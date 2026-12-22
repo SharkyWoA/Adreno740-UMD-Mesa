@@ -26,6 +26,12 @@ def main():
     inline_bos = next(line for line in (drm / "freedreno_ringbuffer_sp.h").read_text().splitlines()
                       if "struct fd_bo *inline_bos[" in line)
     source = PRELUDE.replace("/* inline BO storage */", inline_bos)
+    compat = (drm / "wddm/fd_wddm_compat.h").read_text()
+    source += compat[compat.index("enum fd_wddm_event {"):compat.index("void fd_wddm_count(")]
+    source += """
+static unsigned events[FD_EVT_COUNT];
+static void fd_wddm_count(enum fd_wddm_event reason) { events[reason]++; }
+"""
     source += function(shim, "int fd_wddm_clock_gettime(int clk, struct timespec *ts)\n{")
     source += function(drm / "msm/msm_common.h", "static inline void\nget_abs_timeout(")
     source += function(msm, "static ULONG ComputeWaitMs(")
@@ -35,7 +41,14 @@ def main():
     source += function(drm / "freedreno_drmif.h", "static inline bool\nfd_fence_submitted(")
     source += function(drm / "freedreno_ringbuffer_sp.c", "void\nfd_fence_sp_kick(")
     source += function(drm / "freedreno_pipe.c", "void\nfd_fence_flush(")
-    source += function(drm / "freedreno_pipe.c", "int\nfd_pipe_wait_timeout(")
+    pipe = (drm / "freedreno_pipe.c").read_text()
+    header = (drm / "freedreno_drmif.h").read_text()
+    start = header.index("int fd_pipe_wait_timeout_tagged(")
+    source += header[start:header.index("#endif", start)]
+    start = pipe.index("#ifdef FD_WDDM\nint\nfd_pipe_wait_timeout(")
+    source += pipe[start:pipe.index("uint32_t\nfd_pipe_emit_fence(", start)]
+    resource = (fd / "freedreno_resource.c").read_text()
+    assert resource.count('wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", false)') == 2
     flush = function(fd / "freedreno_fence.c", "static bool\nfence_flush(")
     if "in_dt\n{\n#ifdef FD_WDDM" not in flush:
         raise AssertionError("WDDM batch recording must remain inside the annotated fence_flush")
@@ -123,6 +136,8 @@ PRELUDE = r"""
 #define UTIL_ONCE_FLAG_INIT PTHREAD_ONCE_INIT
 #define util_call_once pthread_once
 #define PIPE_FLUSH_DEFERRED 1
+#define PIPE_FLUSH_END_OF_FRAME 2
+#define PIPE_FLUSH_INTERMEDIATE 128
 #define OS_TIMEOUT_INFINITE UINT64_MAX
 #define NSEC_PER_SEC 1000000000LL
 #define clock_gettime fd_wddm_clock_gettime
@@ -242,7 +257,7 @@ static int wait_gpu(struct fd_pipe *pipe, const struct fd_fence *f, uint64_t ns)
    return failure;
 }
 #define FD_WDDM_MAX_BOS 65536u
-struct fd_bo { unsigned nr_fences; struct fd_fence **fences; unsigned alloc_flags; };
+struct fd_bo { unsigned nr_fences; struct fd_fence **fences; unsigned alloc_flags; bool wgl_scanout; };
 struct fd_submit { struct fd_pipe *pipe; unsigned fence; };
 struct fd_submit_sp {
    struct fd_submit base;
@@ -261,6 +276,7 @@ BO_STUBS = r"""
 #define FD_BO_PREP_NOSYNC 4
 static int fence_lock, refs;
 #define FD_BO_SHARED 16
+#define FD_BO_SCANOUT 32
 static unsigned added;
 static void fd_bo_add_fence(struct fd_bo *bo, struct fd_fence *f) {
    assert(fence_lock && (bo->nr_fences != 1 || bo->fences[0] != f));
@@ -346,7 +362,7 @@ static void test_queue(void) {
    gpu.fence = next.ufence = 4;
    job.out_fence = &next;
    job.build_error = -EIO;
-   fd_fence_sp_kick(&next);
+   fd_fence_sp_kick(&next, FD_EVT_KICK_WAIT);
    assert(!pthread_mutex_lock(&gate));
    assert(!pthread_create(&worker, NULL, submit_job, &job));
    assert(fd_pipe_wait_timeout(&pipe, &next, UINT64_MAX) == -EIO);
@@ -418,9 +434,15 @@ int main(int argc, char **argv) {
    dev.deferred_submits_fence = &f;
    publish(&handle, PIPE_FLUSH_DEFERRED, 1);
    assert(!submitted && !recorded);
+   struct pipe_fence_handle done = {.fence = &f, .pipe = &pipe};
+   publish(&done, PIPE_FLUSH_INTERMEDIATE, 0);
+   assert(!submitted && !recorded && dev.deferred_submits_fence == &f);
    assert(!fd_pipe_fence_finish(NULL, NULL, &handle, UINT64_MAX) && !recorded);
    publish(&handle, 0, 1);
    assert(recorded == 1 && submitted == 1 && !waited);
+   assert(events[FD_EVT_KICK_FENCE] == 1);
+   publish(&done, PIPE_FLUSH_END_OF_FRAME, 1);
+   assert(!events[FD_EVT_KICK_FRAME] && submitted == 1);
    assert(!fd_pipe_fence_finish(NULL, &ctx.base, &handle, 0) && !waited);
    assert(fd_pipe_fence_finish(NULL, NULL, &handle, UINT64_MAX) && budget == UINT64_MAX);
    failure = -ETIMEDOUT;
@@ -433,6 +455,7 @@ int main(int argc, char **argv) {
       assert(fd_pipe_fence_finish(NULL, &ctx.base, &handle, 0));
    assert(!pthread_join(thread, NULL));
    assert(submitted == 1 && recorded == 1 && waited == 2);
+   assert(events[FD_EVT_WAIT_CTX] == 1 && events[FD_EVT_WAIT_NOCTX] == 1);
    f.submit_error = -EIO;
    assert(!fd_pipe_fence_finish(NULL, NULL, &handle, UINT64_MAX));
    f.submit_error = 0;
@@ -442,25 +465,35 @@ int main(int argc, char **argv) {
    f.submit_done = 0;
    dev.deferred_submits_fence = &f;
    assert(fd_pipe_wait_timeout(&pipe, &f, 0) == -ETIMEDOUT);
-   assert(submitted == 2 && waited == 2);
+   assert(submitted == 2 && waited == 2 && events[FD_EVT_KICK_POLL] == 1);
+   f.submit_done = 0;
+   dev.deferred_submits_fence = &f;
+   publish(&done, 0, 0);
+   assert(submitted == 3 && events[FD_EVT_KICK_FLUSH] == 1 && waited == 2);
+   f.submit_done = 0;
+   dev.deferred_submits_fence = &f;
+   publish(&done, PIPE_FLUSH_END_OF_FRAME, 1);
+   assert(submitted == 4 && events[FD_EVT_KICK_FRAME] == 1 && waited == 2);
    gpu.fence = 0;
    f.ufence = UINT32_MAX;
    assert(fd_pipe_wait_timeout(&pipe, &f, 0) == 0);
    f.ufence = 1;
    struct fd_fence *group[5] = { &f, &f, &f, &f, &f };
-   struct fd_bo bo = { 5, group, 0 };
+   struct fd_bo bo = { 5, group, 0, false };
    assert(bo_sync(&bo, FD_BO_PREP_NOSYNC) == -EBUSY && waited == 2 && !refs);
    assert(!bo_sync(&bo, FD_BO_PREP_FLUSH) && waited == 2 && !refs);
    failure = -EIO;
+   assert(!events[FD_EVT_WAIT_DRM]);
    assert(bo_sync(&bo, 1) == -EIO && waited == 7 && !refs);
+   assert(events[FD_EVT_WAIT_DRM] == 5);
    bo.nr_fences = 0;
    assert(!bo_sync(&bo, 1) && !refs);
 
    struct fd_submit_sp submit = {0};
    submit.base.pipe = &pipe;
    assert(ARRAY_SIZE(submit.inline_bos) == 128);
-   struct fd_bo repeated = {1, group, FD_BO_SHARED};
-   struct fd_bo ambiguous = {2, group, 0};
+   struct fd_bo repeated = {1, group, FD_BO_SHARED, false};
+   struct fd_bo ambiguous = {2, group, 0, false};
    struct fd_bo *inputs[] = {&repeated, &ambiguous, &bo};
    struct fd_submit_sp current = {.bos = inputs, .nr_bos = 3};
    assert(prepare(&current, &f)); /* even a duplicate must force shared sync */
@@ -469,6 +502,15 @@ int main(int argc, char **argv) {
    current.merge_bos = 0;
    repeated.alloc_flags = 0;
    assert(!prepare(&current, &other) && current.merge_bos == 3 && added == 5);
+   repeated.alloc_flags = FD_BO_SHARED | FD_BO_SCANOUT;
+   assert(prepare(&current, &f));
+   repeated.wgl_scanout = true;
+   assert(!prepare(&current, &f) && events[FD_EVT_MERGE_WGL] == 1);
+   ambiguous.alloc_flags = FD_BO_SHARED;
+   assert(prepare(&current, &f)); /* mixed group still requires a kick */
+   ambiguous.alloc_flags = 0;
+   repeated.wgl_scanout = false;
+   assert(prepare(&current, &f)); /* generic re-export */
    /* Two 92-BO lists sharing 40 BOs fit the default 160-BO budget. */
    struct fd_submit_sp tail = {.nr_bos = 92, .merge_bos = 92};
    accumulate(&tail, NULL);
@@ -498,6 +540,7 @@ int main(int argc, char **argv) {
    free(bos);
    waited = failure = 0;
    test_queue();
+   assert(events[FD_EVT_WAIT_DRM] == 5 && events[FD_EVT_WAIT_NOCTX] == 2);
    test_tc();
    puts("FD740 deferred handoff, polling, errors, rollover, BOs and KMD deadlines passed");
 }

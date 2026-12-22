@@ -279,18 +279,18 @@ index 6c64e64..2868a5a 100644
     free(dev);
  }
 diff --git a/src/freedreno/drm/freedreno_drmif.h b/src/freedreno/drm/freedreno_drmif.h
-index 4f96c15..33cd7a9 100644
+index 4f96c15..7df1c30 100644
 --- a/src/freedreno/drm/freedreno_drmif.h
 +++ b/src/freedreno/drm/freedreno_drmif.h
 @@ -98,6 +98,8 @@ struct fd_fence {
      */
     struct util_queue_fence ready;
- 
+
 +   int submit_done;    /* acquire before reading the final ufence/kfence */
 +   int submit_error;   /* published by the submit worker before ready */
     uint32_t kfence;     /* kernel fence */
     uint32_t ufence;     /* userspace fence */
- 
+
 @@ -108,11 +110,20 @@ struct fd_fence {
     bool use_fence_fd;
  };
@@ -308,21 +308,35 @@ index 4f96c15..33cd7a9 100644
  struct fd_fence *fd_fence_ref_locked(struct fd_fence *f);
  void fd_fence_del(struct fd_fence *f);
  void fd_fence_del_locked(struct fd_fence *f);
-+void fd_fence_sp_kick(const struct fd_fence *fence);
++void fd_fence_sp_kick(const struct fd_fence *fence, enum fd_wddm_event reason);
  void fd_fence_flush(struct fd_fence *f);
  int fd_fence_wait(struct fd_fence *f);
 
-@@ -223,7 +234,7 @@ struct fd_bo {
+@@ -203,6 +214,10 @@ int fd_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence);
+ /* timeout in nanosec */
+ int fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
+                          uint64_t timeout);
++#ifdef FD_WDDM
++int fd_pipe_wait_timeout_tagged(struct fd_pipe *pipe, const struct fd_fence *fence,
++                                uint64_t timeout, enum fd_wddm_event origin);
++#endif
+
+ /* buffer-object functions:
+  */
+@@ -223,7 +238,10 @@ struct fd_bo {
        NO_CACHE = 0,
        BO_CACHE = 1,
        RING_CACHE = 2,
 -   } bo_reuse : 2;
 +   } bo_reuse : 3;
- 
++#ifdef FD_WDDM
++   bool wgl_scanout; /* private DXGI slot with an explicit producer fence */
++#endif
+
     /* Most recent index in submit's bo table, used to optimize the common
      * case where a bo is used many times in the same submit.
 diff --git a/src/freedreno/drm/freedreno_pipe.c b/src/freedreno/drm/freedreno_pipe.c
-index 53b7228..3dc76f0 100644
+index 53b7228..c2e0d92 100644
 --- a/src/freedreno/drm/freedreno_pipe.c
 +++ b/src/freedreno/drm/freedreno_pipe.c
 @@ -8,6 +8,7 @@
@@ -333,17 +347,34 @@ index 53b7228..3dc76f0 100644
 
  /**
   * priority of zero is highest priority, and higher numeric values are
-@@ -175,13 +176,43 @@ int
+@@ -171,17 +172,63 @@ fd_pipe_wait(struct fd_pipe *pipe, const struct fd_fence *fence)
+    return fd_pipe_wait_timeout(pipe, fence, ~0);
+ }
+
++#ifdef FD_WDDM
+ int
  fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
                       uint64_t timeout)
  {
++   return fd_pipe_wait_timeout_tagged(pipe, fence, timeout, FD_EVT_WAIT_DRM);
++}
++
++int
++fd_pipe_wait_timeout_tagged(struct fd_pipe *pipe, const struct fd_fence *fence,
++                            uint64_t timeout, enum fd_wddm_event origin)
++#else
++int
++fd_pipe_wait_timeout(struct fd_pipe *pipe, const struct fd_fence *fence,
++                     uint64_t timeout)
++#endif
++{
 +#ifdef FD_WDDM
 +   /* ready starts signalled, even before a deferred submit is queued.
 +    * A poll must kick that submit, but must not wait on a worker or GPU.
 +    * A later GPU write must never mask a failed submission. */
 +   if (!fd_fence_submitted(fence)) {
 +      uint64_t start = timeout && timeout != UINT64_MAX ? os_time_get_nano() : 0;
-+      fd_fence_sp_kick(fence);
++      fd_fence_sp_kick(fence, timeout ? FD_EVT_KICK_WAIT : FD_EVT_KICK_POLL);
 +      if (!fd_fence_submitted(fence)) {
 +         if (!timeout)
 +            return -ETIMEDOUT;
@@ -367,24 +398,27 @@ index 53b7228..3dc76f0 100644
 +#endif
     if (!fd_fence_after(fence->ufence, pipe->control->fence))
        return 0;
- 
+
     if (!timeout)
        return -ETIMEDOUT;
- 
-+#ifndef FD_WDDM
+
++#ifdef FD_WDDM
++   /* Count only calls reaching MSM, excluding polls and worker waits. */
++   fd_wddm_count(origin);
++#else
     fd_pipe_flush(pipe, fence->ufence);
 +#endif
- 
+
     return pipe->funcs->wait(pipe, fence, timeout);
  }
-@@ -282,7 +313,15 @@ fd_fence_flush(struct fd_fence *f)
+@@ -282,7 +329,15 @@ fd_fence_flush(struct fd_fence *f)
      * TODO we could simplify this to remove the flush_sync part of
      * fd_pipe_sp_flush() and just rely on the util_queue_fence_wait()
      */
 +#ifdef FD_WDDM
 +   if (fd_fence_submitted(f))
 +      return;
-+   fd_fence_sp_kick(f);
++   fd_fence_sp_kick(f, FD_EVT_KICK_BO);
 +   if (fd_fence_submitted(f))
 +      return;
 +#else
@@ -424,7 +458,7 @@ index 8962699..9fef0c0 100644
   * before destroying the submit.
   */
 diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
-index f18294c..fd435b2 100644
+index f18294c..fd46745 100644
 --- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
 +++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
 @@ -14,6 +14,7 @@
@@ -437,7 +471,7 @@ index f18294c..fd435b2 100644
 
 @@ -35,10 +36,35 @@ fd_ringbuffer_sp_init(struct fd_ringbuffer_sp *fd_ring, uint32_t size,
                        enum fd_ringbuffer_flags flags);
- 
+
  
 +static unsigned
 +append_submit_bo(struct fd_submit_sp *submit, struct fd_bo ***bos,
@@ -481,7 +515,7 @@ index f18294c..fd435b2 100644
 +                                &submit->max_suballoc_bos, bo);
 +         if (idx == UINT32_MAX)
 +            return false;
- 
+
           _mesa_hash_table_insert_pre_hashed(
                 submit->suballoc_bo_table, hash, bo, (void *)(uintptr_t)idx);
        }
@@ -508,7 +542,7 @@ index f18294c..fd435b2 100644
 +                                &submit->max_bos, bo);
 +         if (idx == UINT32_MAX)
 +            return UINT32_MAX;
- 
+
           _mesa_hash_table_insert_pre_hashed(submit->bo_table, hash, bo,
                                              (void *)(uintptr_t)idx);
        }
@@ -530,7 +564,7 @@ index f18294c..fd435b2 100644
  static void
  fd_submit_suballoc_ring_bo(struct fd_submit *submit,
                             struct fd_ringbuffer_sp *fd_ring, uint32_t size)
-@@ -210,19 +248,26 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
+@@ -210,19 +248,35 @@ fd_submit_sp_flush_prep(struct fd_submit *submit, int in_fence_fd,
     for (unsigned i = 0; i < primary->u.nr_cmds; i++)
        fd_submit_append_bo(fd_submit, primary->u.cmds[i].ring_bo);
 
@@ -543,7 +577,16 @@ index f18294c..fd435b2 100644
 -      fd_bo_add_fence(fd_submit->bos[i], out_fence);
 -      has_shared |= fd_submit->bos[i]->alloc_flags & FD_BO_SHARED;
 +      struct fd_bo *bo = fd_submit->bos[i];
-+      has_shared |= bo->alloc_flags & FD_BO_SHARED;
++      /* Only the native WGL shell waits on an explicit producer before
++       * presenting. Retain FD_BO_SHARED for allocation, CPU prep and
++       * residency. A generic shared BO still ends the whole group. */
++      if (bo->alloc_flags & FD_BO_SHARED) {
++         if ((bo->alloc_flags & FD_BO_SCANOUT) &&
++             __atomic_load_n(&bo->wgl_scanout, __ATOMIC_RELAXED))
++            fd_wddm_count(FD_EVT_MERGE_WGL);
++         else
++            has_shared = true;
++      }
 +      /* The same group already owns this BO. The MSM merge will
 +       * deduplicate it, and fd_bo_add_fence would immediately return.
 +       * Keep counting ambiguous cases and all BOs for the hard limit. */
@@ -562,10 +605,10 @@ index f18294c..fd435b2 100644
     fd_submit->in_fence_fd = (in_fence_fd == -1) ?
           -1 : os_dupfd_cloexec(in_fence_fd);
 
-@@ -236,13 +281,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
+@@ -236,13 +290,30 @@ fd_submit_sp_flush_execute(void *job, void *gdata, int thread_index)
     struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
     struct fd_pipe *pipe = submit->pipe;
- 
+
 -   fd_submit->flush_submit_list(&fd_submit->submit_list);
 +   int ret = fd_submit->flush_submit_list(&fd_submit->submit_list);
 +   fd_submit->out_fence->submit_error = ret;
@@ -579,7 +622,7 @@ index f18294c..fd435b2 100644
 +         fd_submit_del(pending);
 +      }
 +   }
- 
+
 -   pthread_mutex_lock(&flush_mtx);
 +   /* Synchronous MSM submits already hold submit_lock and have no
 +    * flush_cnd waiters. Avoid the process-wide mutex and wakeup. */
@@ -598,7 +641,7 @@ index f18294c..fd435b2 100644
 
     DEBUG_MSG("finish: %u", submit->fence);
  }
-@@ -305,14 +367,49 @@ flush_deferred_submits(struct fd_device *dev)
+@@ -305,14 +376,51 @@ flush_deferred_submits(struct fd_device *dev)
     }
  }
 
@@ -606,12 +649,14 @@ index f18294c..fd435b2 100644
 + * can advance until the group is detached. Match by identity under the
 + * submit lock, so a late waiter never kicks the next frame's group. */
 +void
-+fd_fence_sp_kick(const struct fd_fence *fence)
++fd_fence_sp_kick(const struct fd_fence *fence, enum fd_wddm_event reason)
 +{
 +   struct fd_device *dev = fence->pipe->dev;
 +   simple_mtx_lock(&dev->submit_lock);
-+   if (dev->deferred_submits_fence == fence)
++   if (dev->deferred_submits_fence == fence) {
++      fd_wddm_count(reason);
 +      flush_deferred_submits(dev);
++   }
 +   simple_mtx_unlock(&dev->submit_lock);
 +}
 +
@@ -651,10 +696,14 @@ index f18294c..fd435b2 100644
 
     /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
      * cmds before we exceed the size of the ringbuffer, which results in
-@@ -347,6 +444,21 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -344,9 +452,26 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+     */
+    if (!list_is_empty(&dev->deferred_submits) &&
+        (last_submit(&dev->deferred_submits)->pipe != submit->pipe)) {
++      fd_wddm_count(FD_EVT_KICK_PIPE);
        flush_deferred_submits(dev);
     }
- 
+
 +   /* Under submit_lock the tail owns the totals for this batch. Reserve
 +    * space for the unfinalized primary's command BOs before sharing a fence.
 +    */
@@ -665,15 +714,16 @@ index f18294c..fd435b2 100644
 +      unsigned cmds = fd_ringbuffer_cmd_count(submit->primary);
 +      if (tail->batch_cmds + cmds > FD_WDDM_MAX_CMDS ||
 +          tail->batch_bos + current->nr_bos + cmds > FD_WDDM_MAX_BOS) {
++         fd_wddm_count(FD_EVT_KICK_LIMIT);
 +         flush_deferred_submits(dev);
 +         tail = NULL;
 +      }
 +   }
 +
     list_addtail(&fd_submit_ref(submit)->node, &dev->deferred_submits);
- 
+
     if (!dev->deferred_submits_fence)
-@@ -359,6 +471,14 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+@@ -359,6 +484,14 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
        out_fence->use_fence_fd = true;
 
     bool has_shared = fd_submit_sp_flush_prep(submit, in_fence_fd, out_fence);
@@ -688,7 +738,16 @@ index f18294c..fd435b2 100644
 
     /* Having an in fence means it is explicit sync*/
     if ((in_fence_fd != -1) && !dev->disable_explicit_sync_heuristic)
-@@ -400,7 +520,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+@@ -388,6 +521,8 @@ fd_submit_sp_flush(struct fd_submit *submit, int in_fence_fd, bool use_fence_fd)
+       return out_fence;
+    }
+
++   fd_wddm_count(use_fence_fd ? FD_EVT_KICK_FD :
++                 has_shared ? FD_EVT_KICK_SHARED : FD_EVT_KICK_LIMIT);
+    flush_deferred_submits(dev);
+
+    simple_mtx_unlock(&dev->submit_lock);
+@@ -400,7 +535,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
  {
     struct fd_device *dev = pipe->dev;
 
@@ -697,7 +756,16 @@ index f18294c..fd435b2 100644
        return;
 
     MESA_TRACE_FUNC();
-@@ -421,7 +541,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+@@ -409,6 +544,8 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
+
+    assert(!fd_fence_after(fence, pipe->last_enqueue_fence));
+
++   if (!list_is_empty(&dev->deferred_submits))
++      fd_wddm_count(FD_EVT_KICK_PIPE);
+    flush_deferred_submits(dev);
+
+    simple_mtx_unlock(&dev->submit_lock);
+@@ -421,7 +558,7 @@ fd_pipe_sp_flush(struct fd_pipe *pipe, uint32_t fence)
      * them to the kernel
      */
     pthread_mutex_lock(&flush_mtx);
@@ -706,7 +774,7 @@ index f18294c..fd435b2 100644
        pthread_cond_wait(&flush_cnd, &flush_mtx);
     }
     pthread_mutex_unlock(&flush_mtx);
-@@ -444,10 +564,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
+@@ -444,10 +581,12 @@ fd_submit_sp_destroy(struct fd_submit *submit)
     slab_destroy_child(&fd_submit->ring_pool);
 
     fd_bo_del_array(fd_submit->bos, fd_submit->nr_bos);
@@ -721,7 +789,7 @@ index f18294c..fd435b2 100644
 
     if (fd_submit->out_fence)
        fd_fence_del(fd_submit->out_fence);
-@@ -467,6 +589,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
+@@ -467,6 +606,10 @@ fd_submit_sp_new(struct fd_pipe *pipe, flush_submit_list_fn flush_submit_list)
     struct fd_submit_sp *fd_submit = calloc(1, sizeof(*fd_submit));
     struct fd_submit *submit;
 
@@ -787,13 +855,13 @@ index 944ce83..3494d02 100644
    'virtio/virtio_bo.c',
    'virtio/virtio_device.c',
 diff --git a/src/freedreno/drm/msm/msm_ringbuffer_sp.c b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
-index d2608a1..9696529 100644
+index d2608a1..2a8f196 100644
 --- a/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 +++ b/src/freedreno/drm/msm/msm_ringbuffer_sp.c
 @@ -16,6 +16,14 @@
  #include "freedreno_rd_output.h"
  #include "msm_priv.h"
- 
+
 +#ifdef FD_WDDM
 +_Static_assert(sizeof(struct drm_msm_gem_submit) == 72, "MSM submit ABI");
 +_Static_assert(sizeof(struct drm_msm_gem_submit_cmd) == 32, "MSM command ABI");
@@ -839,9 +907,9 @@ index d2608a1..9696529 100644
     }
 -
 -   struct drm_msm_gem_submit_cmd cmds[nr_cmds];
- 
+
     unsigned cmd_idx = 0;
- 
+
 @@ -50,6 +66,14 @@ flush_submit_list(struct list_head *submit_list)
     foreach_submit_safe (submit, submit_list) {
        struct fd_ringbuffer_sp *deferred_primary =
@@ -865,20 +933,38 @@ index d2608a1..9696529 100644
 
           cmd_idx++;
        }
-@@ -77,6 +102,9 @@ flush_submit_list(struct list_head *submit_list)
+@@ -72,11 +97,27 @@ flush_submit_list(struct list_head *submit_list)
+       }
+
+       struct fd_submit_sp *fd_deferred_submit = to_fd_submit_sp(submit);
++      /* A certified blit can now precede the last batch. Its source
++       * remains read-only only if the tail and all previously merged
++       * batches left it alone. Check handles to catch aliases. */
++      if (!read_only && fd_deferred_submit->scanout_blit_src) {
++         read_only = fd_deferred_submit->scanout_blit_src;
++         for (unsigned j = 0; j < fd_submit->nr_bos; j++) {
++            if (fd_submit->bos[j]->handle == read_only) {
++               read_only = 0;
++               break;
++            }
++         }
++      }
+       for (unsigned i = 0; i < fd_deferred_submit->nr_bos; i++) {
+          /* Note: if bo is used in both the current submit and the deferred
            * submit being merged, we expect to hit the fast-path as we add it
            * to the current submit:
            */
 +         /* A prior use in the merged ioctl may have been a writer. */
-+         if (read_only && fd_deferred_submit->bos[i]->handle == read_only)
++         if (read_only && fd_deferred_submit->scanout_blit_src != read_only &&
++             fd_deferred_submit->bos[i]->handle == read_only)
 +            read_only = 0;
           fd_submit_append_bo(fd_submit, fd_deferred_submit->bos[i]);
        }
 
-@@ -100,26 +128,24 @@ flush_submit_list(struct list_head *submit_list)
+@@ -100,26 +141,24 @@ flush_submit_list(struct list_head *submit_list)
        req.flags |= MSM_SUBMIT_FENCE_FD_OUT;
     }
- 
+
 -   /* Needs to be after get_cmd() as that could create bos/cmds table:
 -    *
 -    * NOTE allocate on-stack in the common case, but with an upper-
@@ -904,7 +990,7 @@ index d2608a1..9696529 100644
 +         goto out;
 +      }
     }
- 
+
     for (unsigned i = 0; i < fd_submit->nr_bos; i++) {
        submit_bos[i].flags = fd_submit->bos[i]->reloc_flags;
        submit_bos[i].handle = fd_submit->bos[i]->handle;
@@ -914,17 +1000,17 @@ index d2608a1..9696529 100644
     }
 
     req.bos = VOID2U64(submit_bos);
-@@ -141,8 +167,11 @@ flush_submit_list(struct list_head *submit_list)
- 
+@@ -141,8 +180,11 @@ flush_submit_list(struct list_head *submit_list)
+
     msm_dump_rd(pipe, &req);
- 
+
 -   if (!bos_on_stack)
 +out:
 +   if (submit_bos && submit_bos != inline_bos)
        free(submit_bos);
 +   if (cmds && cmds != inline_cmds)
 +      free(cmds);
- 
+
     if (fd_submit->in_fence_fd != -1)
        close(fd_submit->in_fence_fd);
 diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
@@ -1023,8 +1109,21 @@ index b25d6aa..fd77870 100644
         tres->cpu_storage) {
        struct pipe_transfer *transfer;
        struct pipe_box box;
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc b/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc
+index 29ec5b1..ae71052 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_barrier.cc
+@@ -120,7 +120,7 @@ fd6_texture_barrier(struct pipe_context *pctx, unsigned flags)
+        * keeping.  So hopefully no one calls glTextureBarrierNV() just
+        * for lolz.
+        */
+-      pctx->flush(pctx, NULL, 0);
++      pctx->flush(pctx, NULL, PIPE_FLUSH_INTERMEDIATE);
+       return;
+    }
+
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
-index 0ef43d9..6ff1724 100644
+index 0ef43d9..8d9c383 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_blitter.cc
 @@ -435,6 +435,10 @@ emit_blit_buffer_dst(fd_ncrb<CHIP> &ncrb, struct fd_resource *dst,
@@ -1104,7 +1203,58 @@ index 0ef43d9..6ff1724 100644
 
           ncrb.add(GRAS_A2D_SRC_XMIN(CHIP, sshift));
           ncrb.add(GRAS_A2D_SRC_XMAX(CHIP, sshift + w - 1));
-@@ -1068,6 +1089,9 @@ fd6_clear_buffer(struct pipe_context *pctx,
+@@ -914,7 +935,8 @@ emit_clear_color(fd_ncrb<CHIP> &ncrb, enum pipe_format pfmt,
+
+ template <chip CHIP>
+ static void
+-clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz, double depth)
++clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz,
++                double depth, unsigned offset)
+ {
+    fd_ncrb<CHIP> ncrb(cs, 15);
+
+@@ -924,7 +946,7 @@ clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz, double
+       .y = zsbuf->lrz_layout.lrz_height * zsbuf->b.b.array_size - 1,
+    ));
+
+-   union pipe_color_union clear_color = { .f = {depth} };
++   union pipe_color_union clear_color = { .f = {(float)depth} };
+
+    emit_clear_color<CHIP>(ncrb, PIPE_FORMAT_Z16_UNORM, &clear_color);
+    emit_blit_setup<CHIP>(ncrb, PIPE_FORMAT_Z16_UNORM, {.color = &clear_color});
+@@ -934,7 +956,7 @@ clear_lrz_setup(fd_cs &cs, struct fd_resource *zsbuf, struct fd_bo *lrz, double
+       .tile_mode = TILE6_LINEAR,
+       .color_swap = WZYX,
+    ));
+-   ncrb.add(A6XX_RB_A2D_DEST_BUFFER_BASE(.bo = lrz));
++   ncrb.add(A6XX_RB_A2D_DEST_BUFFER_BASE(.bo = lrz, .bo_offset = offset));
+    ncrb.add(A6XX_RB_A2D_DEST_BUFFER_PITCH(zsbuf->lrz_layout.lrz_pitch * 2));
+ }
+
+@@ -949,14 +971,15 @@ fd6_clear_lrz(fd_cs &cs, struct fd_resource *zsbuf,
+       fprintf(stderr, "\n");
+    }
+
+-   clear_lrz_setup<CHIP>(cs, zsbuf, lrz, depth);
+-
+-   /*
+-    * Blit command:
++   /* Match tu6_clear_lrz for Z32 when FC is disabled or incomplete.
++    * A7xx has two LRZ buffers, both storing 16-bit bounds.
+     */
+-
+-   fd_pkt7(cs, CP_BLIT, 1)
+-      .add(CP_BLIT_0(.op = BLIT_OP_SCALE));
++   bool z32 = CHIP == A7XX && zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT;
++   for (unsigned i = 0; i < (z32 ? 2u : 1u); i++) {
++      clear_lrz_setup<CHIP>(cs, zsbuf, lrz, depth, i * zsbuf->lrz_layout.lrz_buffer_size);
++      fd_pkt7(cs, CP_BLIT, 1)
++         .add(CP_BLIT_0(.op = BLIT_OP_SCALE));
++   }
+ }
+ FD_GENX(fd6_clear_lrz);
+
+@@ -1068,6 +1091,9 @@ fd6_clear_buffer(struct pipe_context *pctx,
     struct fd_batch *batch = fd_bc_alloc_batch(ctx, true);
     fd_cs cs(batch->draw);
 
@@ -1114,45 +1264,67 @@ index 0ef43d9..6ff1724 100644
     fd_screen_lock(ctx->screen);
     fd_batch_resource_write(batch, rsc);
     fd_screen_unlock(ctx->screen);
-@@ -1392,6 +1416,45 @@ fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
+@@ -1208,7 +1234,7 @@ fd6_clear_texture(struct pipe_context *pctx, struct pipe_resource *prsc,
+       return;
+    }
+
+-   union pipe_color_union color;
++   union pipe_color_union color = {};
+
+    if (util_format_is_depth_or_stencil(prsc->format)) {
+       const struct util_format_description *desc =
+@@ -1392,6 +1418,58 @@ fd6_resolve_tile(struct fd_batch *batch, fd_cs &cs, uint32_t base,
  }
  FD_GENX(fd6_resolve_tile);
 
 +#ifdef FD_WDDM
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_batch_uploads, "A740_FD_BATCH_UPLOADS", true)
 +
-+/* Only accumulate copies from a persistent upload buffer into the same
-+ * private buffer. Neither endpoint may have another pending batch. Using
-+ * the tracked resources avoids caching weak pointers across orphaning.
++/* A run can span independent private buffers, including the temporary
++ * write-only buffers allocated by fd_alloc_staging(). Keep reads and
++ * writes disjoint across the run. Use tracking, never cached pointers.
 + */
 +static bool
 +can_batch_upload(struct fd_context *ctx, struct fd_resource *src,
 +                 struct fd_resource *dst, const struct pipe_blit_info *info) assert_dt
 +{
-+   if (src->b.b.target != PIPE_BUFFER || dst->b.b.target != PIPE_BUFFER ||
-+       !(src->b.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) ||
-+       dst->b.b.flags || src->b.is_shared || dst->b.is_shared ||
-+       ((src->bo->alloc_flags | dst->bo->alloc_flags) & FD_BO_SHARED) ||
-+       src->bo->handle == dst->bo->handle ||
-+       info->src.box.width <= 0 || info->src.box.width > 256 * 1024 ||
-+       ctx->batch || !ctx->screen->reorder || ctx->in_fence_fd != -1 ||
-+       ctx->cond_query || !list_is_empty(&ctx->acc_active_queries) ||
-+       !list_is_empty(&ctx->hw_active_queries) || !debug_get_option_fd_batch_uploads())
++   if (src->b.b.target != PIPE_BUFFER || dst->b.b.target != PIPE_BUFFER)
 +      return false;
++
++   if (!(src->b.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
++       !(src->b.b.usage == PIPE_USAGE_STAGING && !src->b.b.flags)) {
++      fd_wddm_count(FD_EVT_COPY_SOURCE);
++      return false;
++   }
++   if (ctx->batch) {
++      fd_wddm_count(FD_EVT_COPY_DRAW);
++      return false;
++   }
++   if (dst->b.b.flags || src->b.is_shared || dst->b.is_shared ||
++       ((src->bo->alloc_flags | dst->bo->alloc_flags) & FD_BO_SHARED) ||
++       /* Heap slices all have dummy handle zero, but distinct live
++        * allocations cannot overlap. Real handles can alias. */
++       src->bo == dst->bo || (src->bo->handle && src->bo->handle == dst->bo->handle) ||
++       info->src.box.width <= 0 || info->src.box.width > 256 * 1024 ||
++       !ctx->screen->reorder || ctx->in_fence_fd != -1 ||
++       ctx->cond_query || !list_is_empty(&ctx->acc_active_queries) ||
++       !list_is_empty(&ctx->hw_active_queries) || !debug_get_option_fd_batch_uploads()) {
++      fd_wddm_count(FD_EVT_COPY_GUARD);
++      return false;
++   }
 +
 +   struct fd_batch *batch = ctx->batch_nondraw;
 +   fd_screen_lock(ctx->screen);
-+   bool eligible;
-+   if (!batch) {
-+      eligible = !src->track->batch_mask && !dst->track->batch_mask;
-+   } else {
-+      eligible = batch->upload_copies && !batch->fence && !batch->barrier &&
-+                 batch->update_seqno == ctx->update_count &&
-+                 !src->track->write_batch && dst->track->write_batch == batch &&
-+                 src->track->batch_mask == (1u << batch->idx) &&
-+                 dst->track->batch_mask == (1u << batch->idx);
-+   }
++   uint32_t mask = batch ? 1u << batch->idx : 0;
++   bool barrier = batch && (batch->barrier || batch->fence);
++   bool contiguous = !batch || (batch->upload_copies && batch->update_seqno == ctx->update_count);
++   bool readable = !src->track->write_batch && !(src->track->batch_mask & ~mask);
++   bool writable = (!dst->track->batch_mask && !dst->track->write_batch) ||
++                   (batch && dst->track->batch_mask == mask && dst->track->write_batch == batch);
++   bool eligible = contiguous && !barrier && readable && writable;
 +   fd_screen_unlock(ctx->screen);
++   fd_wddm_count(barrier ? FD_EVT_COPY_BARRIER : !eligible ? FD_EVT_COPY_BUSY :
++                 batch ? FD_EVT_COPY_JOIN : FD_EVT_COPY_START);
 +   return eligible;
 +}
 +#endif
@@ -1160,7 +1332,7 @@ index 0ef43d9..6ff1724 100644
  template <chip CHIP>
  static bool
  handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
-@@ -1410,13 +1473,42 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+@@ -1410,13 +1488,42 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
     fd6_validate_format(ctx, src, info->src.format);
     fd6_validate_format(ctx, dst, info->dst.format);
 
@@ -1204,7 +1376,7 @@ index 0ef43d9..6ff1724 100644
     fd_screen_unlock(ctx->screen);
 
     assert(!batch->flushed);
-@@ -1458,7 +1550,17 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
+@@ -1458,7 +1565,17 @@ handle_rgba_blit(struct fd_context *ctx, const struct pipe_blit_info *info)
                            FD6_FLUSH_CACHE |
                            FD6_WAIT_FOR_IDLE);
 
@@ -1223,6 +1395,29 @@ index 0ef43d9..6ff1724 100644
     fd_batch_reference(&batch, NULL);
 
     /* Acc query state will have been dirtied by our fd_batch_update_queries, so
+@@ -1550,6 +1667,22 @@ handle_zs_blit(struct fd_context *ctx,
+    case PIPE_FORMAT_Z32_FLOAT:
+       assert(info->mask == PIPE_MASK_Z);
+       blit.mask = PIPE_MASK_R;
++#ifdef FD_WDDM
++      /* Either end can be the compressed image, including the old BO
++       * during uncompress. Reinterpreting it as UINT would demote again.
++       * Only A2D uses the red mask. Keep the depth mask for u_blitter.
++       */
++      if (info->dst.format == PIPE_FORMAT_Z32_FLOAT &&
++          src->b.b.format == PIPE_FORMAT_Z32_FLOAT &&
++          dst->b.b.format == PIPE_FORMAT_Z32_FLOAT &&
++          (src->layout.ubwc || dst->layout.ubwc)) {
++         blit.sample0_only = true;
++         if (!handle_rgba_blit<CHIP>(ctx, &blit))
++            return fd_blitter_blit(ctx, info);
++         fd_wddm_count(FD_EVT_Z32_COPY_NATIVE);
++         return true;
++      }
++#endif
+       blit.src.format = PIPE_FORMAT_R32_UINT;
+       blit.dst.format = PIPE_FORMAT_R32_UINT;
+       blit.sample0_only = true;
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_context.h b/src/gallium/drivers/freedreno/a6xx/fd6_context.h
 index e27d81a..ec4209b 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_context.h
@@ -1248,8 +1443,125 @@ index e27d81a..ec4209b 100644
        };
        uint32_t val : 8;
     };
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+index d9840c0..c1d3690 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -471,9 +471,25 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       }
+    }
+
++#ifdef FD_WDDM
++   struct pipe_surface *zs = &ctx->batch->framebuffer.zsbuf;
++   /* A copy or map can invalidate LRZ without changing the bound ZSA. */
++   bool z32 = zs->texture && zs->format == PIPE_FORMAT_Z32_FLOAT;
++   if (z32 && (fd6_ctx->last.lrz.enable || fd6_ctx->last.lrz.test) &&
++       !fd_resource(zs->texture)->lrz_valid)
++      emit.dirty_groups |= BIT(FD6_GROUP_LRZ);
++#endif
+    if (emit.dirty_groups)
+       fd6_emit_3d_state<PIPELINE, CHIP>(cs, &emit);
+
++#ifdef FD_WDDM
++   if (z32 && fd6_ctx->last.lrz.enable && fd_wddm_trace_enabled()) {
++      fd_wddm_count(FD_EVT_LRZ_DRAW_VALID);
++      if (fd6_ctx->last.lrz.write)
++         fd_wddm_count(FD_EVT_LRZ_DRAW_WRITE);
++   }
++#endif
++
+    /* All known firmware versions do not wait for WFI's with CP_DRAW_AUTO.
+     * Plus, for the common case where the counter buffer is written by
+     * vkCmdEndTransformFeedback, we need to wait for the CP_WAIT_MEM_WRITES to
+@@ -611,7 +627,7 @@ fd6_update_draw(struct fd_context *ctx)
+ }
+
+ static bool
+-do_lrz_clear(struct fd_context *ctx, enum fd_buffer_mask buffers)
++do_lrz_clear(struct fd_context *ctx, enum fd_buffer_mask buffers, double depth)
+ {
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+
+@@ -620,7 +636,18 @@ do_lrz_clear(struct fd_context *ctx, enum fd_buffer_mask buffers)
+
+    struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+
+-   return (buffers & FD_BUFFER_DEPTH) && zsbuf->lrz;
++   if (!(buffers & FD_BUFFER_DEPTH) || !zsbuf->lrz)
++      return false;
++
++   /* Only full, exactly representable clears seed Z32 LRZ. A smaller
++    * framebuffer leaves real depth outside its bounds untouched.
++    */
++   if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT)
++      return !zsbuf->b.is_shared && pfb->zsbuf.format == PIPE_FORMAT_Z32_FLOAT &&
++             pfb->width == zsbuf->b.b.width0 && pfb->height == zsbuf->b.b.height0 &&
++             pfb->samples <= 1 && (depth == 0.0 || depth == 1.0);
++
++   return true;
+ }
+
+ static bool
+@@ -631,6 +658,7 @@ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+    struct pipe_framebuffer_state *pfb = &ctx->batch->framebuffer;
+    struct fd_batch_subpass *subpass = ctx->batch->subpass;
+    unsigned color_buffers = buffers >> 2;
++   bool clear_lrz = do_lrz_clear(ctx, buffers, depth);
+
+    if (pfb->samples > 1) {
+       /* we need to do multisample clear on 3d pipe, so fallback to u_blitter.
+@@ -647,7 +675,7 @@ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+       /* If we won't be able to do any fast-clears, avoid pointlessly
+        * splitting out a new subpass:
+        */
+-      if (pfb->samples > 1 && !do_lrz_clear(ctx, buffers))
++      if (pfb->samples > 1 && !clear_lrz)
+          return true;
+
+       subpass = fd_batch_create_subpass(ctx->batch);
+@@ -657,20 +685,32 @@ fd6_clear(struct fd_context *ctx, enum fd_buffer_mask buffers,
+        * new pass.  Otherwise unconditional writes to the depth buffer
+        * would cause LRZ state to be invalid.
+        */
+-      if (do_lrz_clear(ctx, buffers)) {
++      if (clear_lrz) {
+          struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+-
+-         fd_bo_del(subpass->lrz);
+-         subpass->lrz = fd_bo_new(ctx->screen->dev, fd_bo_size(zsbuf->lrz),
+-                                  FD_BO_NOMAP, "lrz");
+-         fd_bo_del(zsbuf->lrz);
+-         zsbuf->lrz = fd_bo_ref(subpass->lrz);
++         struct fd_bo *bo = fd_bo_new(ctx->screen->dev, fd_bo_size(zsbuf->lrz),
++                                       FD_BO_NOMAP, "lrz");
++         if (bo) {
++            fd_bo_del(subpass->lrz);
++            subpass->lrz = bo;
++            fd_bo_del(zsbuf->lrz);
++            zsbuf->lrz = fd_bo_ref(bo);
++         } else {
++            clear_lrz = false;
++         }
+       }
+    }
+
+-   if (do_lrz_clear(ctx, buffers)) {
++   if (!clear_lrz && (buffers & FD_BUFFER_DEPTH) && pfb->zsbuf.texture &&
++       fd_resource(pfb->zsbuf.texture)->lrz) {
++      fd_resource(pfb->zsbuf.texture)->lrz_valid = false;
++      subpass->fast_cleared &= ~FD_BUFFER_LRZ;
++   }
++
++   if (clear_lrz) {
+       struct fd_resource *zsbuf = fd_resource(pfb->zsbuf.texture);
+
++      if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT)
++         ctx->gen_dirty |= BIT(FD6_GROUP_LRZ);
+       zsbuf->lrz_valid = true;
+       zsbuf->lrz_direction = FD_LRZ_UNKNOWN;
+       subpass->clear_depth = depth;
 diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
-index e5ce65a..893b455 100644
+index e5ce65a..f25eb65 100644
 --- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 +++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
 @@ -79,7 +79,7 @@ static enum a6xx_ztest_mode
@@ -1258,19 +1570,35 @@ index e5ce65a..893b455 100644
     if (emit->prog->lrz_mask.z_mode != A6XX_INVALID_ZTEST)
 -      return emit->prog->lrz_mask.z_mode;
 +      return (enum a6xx_ztest_mode)emit->prog->lrz_mask.z_mode;
- 
+
     struct fd_context *ctx = emit->ctx;
     struct fd6_zsa_stateobj *zsa = fd6_zsa_stateobj(ctx->zsa);
-@@ -213,7 +213,7 @@ compute_lrz_state(struct fd6_emit *emit) assert_dt
+@@ -212,8 +212,12 @@ compute_lrz_state(struct fd6_emit *emit) assert_dt
+     * of direction, it is possible to increase/decrease the z value
      * to the point where the overly-conservative test is incorrect.
      */
-    if (zsa->base.depth_writemask) {
+-   if (zsa->base.depth_writemask) {
 -      rsc->lrz_direction = lrz.direction;
++   /* A disabled depth test can still have a write mask. It must not
++    * erase the direction of earlier Z32 writes before a reversal.
++    */
++   if (zsa->base.depth_writemask &&
++       (rsc->b.b.format != PIPE_FORMAT_Z32_FLOAT || zsa->base.depth_enabled)) {
 +      rsc->lrz_direction = (enum fd_lrz_direction)lrz.direction;
     }
- 
+
     return lrz;
-@@ -246,8 +246,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
+@@ -226,6 +230,9 @@ build_lrz(struct fd6_emit *emit) assert_dt
+    struct fd_context *ctx = emit->ctx;
+    struct fd6_context *fd6_ctx = fd6_context(ctx);
+    struct fd6_lrz_state lrz = compute_lrz_state(emit);
++#ifdef FD_WDDM
++   ctx->batch->lrz_enabled |= lrz.enable;
++#endif
+
+    /* If the LRZ state has not changed, we can skip the emit: */
+    if (!ctx->last.dirty && (fd6_ctx->last.lrz.val == lrz.val))
+@@ -246,8 +253,8 @@ build_lrz(struct fd6_emit *emit) assert_dt
                 .disable_on_wrong_dir = false,  /* a6xx only */
        ))
        .add(A6XX_RB_LRZ_CNTL(.enable = lrz.enable, ))
@@ -1278,18 +1606,18 @@ index e5ce65a..893b455 100644
 -      .add(GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = lrz.z_mode, ));
 +      .add(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = (enum a6xx_ztest_mode)lrz.z_mode, ))
 +      .add(GRAS_SU_DEPTH_PLANE_CNTL(CHIP, .z_mode = (enum a6xx_ztest_mode)lrz.z_mode, ));
- 
+
     return crb;
  }
-@@ -631,6 +631,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
+@@ -631,6 +638,17 @@ fd6_emit_3d_state(fd_cs &cs, struct fd6_emit *emit)
           fd6_state_take_group(&emit->state, state, FD6_GROUP_PROG_FB_RAST);
           break;
        case FD6_GROUP_BLEND:
 +#ifdef FD_WDDM
-+         /* Remember blend changes across the entire cleared pass. A6xx
++         /* Remember blend changes across the entire pass. A6xx
 +          * does not call fd_blend_tracking() in its draw path.
 +          */
-+         if (ctx->batch->cleared && pfb->nr_cbufs == 1) {
++         if (pfb->nr_cbufs == 1) {
 +            if (ctx->blend->rt[0].blend_enable)
 +               ctx->batch->gmem_reason |= FD_GMEM_BLEND_ENABLED;
 +            if (ctx->blend->logicop_enable)
@@ -1299,15 +1627,237 @@ index e5ce65a..893b455 100644
           state = fd6_blend_variant<CHIP>(ctx->blend, pfb->samples, ctx->sample_mask)
                      ->stateobj;
           fd6_state_add_group(&emit->state, state, FD6_GROUP_BLEND);
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_emit.h b/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
+index 52eaf13..bde9098 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.h
+@@ -265,7 +265,22 @@ template <chip CHIP>
+ static inline void
+ fd6_fence_write(fd_cs &cs, uint32_t val, struct fd_bo *bo, uint32_t offset)
+ {
+-   __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
++   if (CHIP >= A7XX) {
++      /* FD_CACHE_CLEAN has no seqno on A7xx. Publish the fence after
++       * ZPASS_DONE using the same timestamp event as Turnip autotune.
++       */
++      fd_pkt7(cs, CP_EVENT_WRITE7, 4)
++         .add(CP_EVENT_WRITE7_0(
++            .event = CACHE_FLUSH_TS,
++            .write_src = EV_WRITE_USER_32B,
++            .write_dst = EV_DST_RAM,
++            .write_enabled = true,
++         ))
++         .add(EV_DST_RAM_CP_EVENT_WRITE7_1(bo, offset))
++         .add(val);
++   } else {
++      __event_write<CHIP>(cs, FD_CACHE_CLEAN, EV_WRITE_USER_32B, EV_DST_RAM, val, bo, offset);
++   }
+ }
+
+ template <chip CHIP>
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+index b1a3490..ec0e0d2 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -299,6 +299,8 @@ lrzfc_enabled(struct fd_resource *zsbuf)
+ {
+    if ((CHIP < A7XX) || FD_DBG(NOLRZFC) || !zsbuf)
+       return false;
++   if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT && !zsbuf->lrz_layout.lrz_fc_size)
++      return false;
+    return fdl6_lrz_fc_fully_covered(&zsbuf->lrz_layout);
+ }
+
+@@ -418,6 +420,8 @@ emit_lrz_clears(struct fd_batch *batch)
+             .add(GRAS_LRZ_DEPTH_CLEAR(CHIP, subpass->clear_depth));
+          fd6_event_write<CHIP>(ctx, cs, FD_LRZ_CLEAR);
+       } else {
++         if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT)
++            fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+          fd6_clear_lrz<CHIP>(cs, zsbuf, subpass->lrz, subpass->clear_depth);
+       }
+
+@@ -440,6 +444,8 @@ emit_lrz_clears(struct fd_batch *batch)
+       fd6_emit_flushes<CHIP>(batch->ctx, cs,
+                              FD6_FLUSH_CCU_COLOR |
+                              FD6_INVALIDATE_CACHE);
++      if (zsbuf->b.b.format == PIPE_FORMAT_Z32_FLOAT && !lrzfc_enabled<CHIP>(zsbuf))
++         fd_pkt7(cs, CP_WAIT_FOR_IDLE, 0);
+    }
+ }
+
+@@ -867,6 +873,19 @@ check_vsc_overflow(struct fd_context *ctx)
+    }
+ }
+
++static void
++emit_sample_count(fd_cs &cs, struct fd_bo *bo, uint32_t offset, bool end)
++{
++   fd_pkt7(cs, CP_EVENT_WRITE7, 3)
++      .add(CP_EVENT_WRITE7_0(
++         .event = ZPASS_DONE,
++         .write_sample_count = true,
++         .sample_count_end_offset = end,
++         .write_accum_sample_count_diff = end,
++      ))
++      .add(EV_DST_RAM_CP_EVENT_WRITE7_1(bo, offset));
++}
++
+ template <chip CHIP>
+ static void
+ emit_common_init(fd_cs &cs, struct fd_batch *batch)
+@@ -896,14 +915,12 @@ emit_common_init(fd_cs &cs, struct fd_batch *batch)
+          fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_DEPTH);
+       }
+    } else {
+-      fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+-         .add(CP_EVENT_WRITE7_0(
+-            .event = ZPASS_DONE,
+-            .write_sample_count = true,
+-         ))
+-         .add(EV_DST_RAM_CP_EVENT_WRITE7_1(
+-            results_ptr(at, result[result->idx].samples_start)
+-         ));
++      emit_sample_count(cs, results_ptr(at, result[result->idx].samples_start), false);
++      /* As in Turnip, close this pair before any occlusion query pairs
++       * in the draw stream. Firmware cannot handle nested ZPASS_DONE.
++       */
++      if (batch->has_zpass_query)
++         emit_sample_count(cs, results_ptr(at, result[result->idx].samples_start), true);
+    }
+ }
+
+@@ -935,16 +952,10 @@ emit_common_fini(fd_cs &cs, struct fd_batch *batch)
+       fd_pkt4(cs, 1)
+          .add(A6XX_RB_SAMPLE_COUNTER_CNTL(.copy = true));
+
+-      fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+-         .add(CP_EVENT_WRITE7_0(
+-            .event = ZPASS_DONE,
+-            .write_sample_count = true,
+-            .sample_count_end_offset = true,
+-            .write_accum_sample_count_diff = true,
+-         ))
+-         .add(EV_DST_RAM_CP_EVENT_WRITE7_1(
+-            results_ptr(at, result[result->idx].samples_start)
+-         ));
++      /* Open a matching pair at +16. The real end overwrites it. */
++      if (batch->has_zpass_query)
++         emit_sample_count(cs, results_ptr(at, result[result->idx].samples_end), false);
++      emit_sample_count(cs, results_ptr(at, result[result->idx].samples_start), true);
+    }
+
+    fd6_fence_write<CHIP>(cs, result->fence, results_ptr(at, fence));
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_query.cc b/src/gallium/drivers/freedreno/a6xx/fd6_query.cc
+index bf196aa..402c393 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_query.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_query.cc
+@@ -86,6 +86,7 @@ occlusion_resume(struct fd_acc_query *aq, struct fd_batch *batch)
+          fd6_event_write<CHIP>(ctx, cs, FD_CCU_CLEAN_DEPTH);
+       }
+    } else {
++      batch->has_zpass_query = true;
+       fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+          .add(CP_EVENT_WRITE7_0(
+             .event = ZPASS_DONE,
+@@ -158,6 +159,7 @@ occlusion_pause(struct fd_acc_query *aq, struct fd_batch *batch) assert_dt
+          .add(CP_MEM_TO_MEM_SRC_B(query_sample(aq, stop)))
+          .add(CP_MEM_TO_MEM_SRC_C(query_sample(aq, start)));
+    } else {
++      batch->has_zpass_query = true;
+       fd_pkt7(cs, CP_EVENT_WRITE7, 3)
+          .add(CP_EVENT_WRITE7_0(
+             .event = ZPASS_DONE,
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+index 9057883..e3bc433 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -141,6 +141,12 @@ valid_ubwc_format_cast(struct fd_resource *rsc, enum pipe_format format)
+
+    assert(rsc->layout.ubwc);
+
++   /* Matching Z32 was already accepted by fd6_check_valid_format.
++    * Don't extend the packed depth or generic color exceptions to it.
++    */
++   if (orig_format == PIPE_FORMAT_Z32_FLOAT)
++      return format == orig_format;
++
+    /* Special case "casting" format in hw: */
+    if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT_AS_R8G8B8A8)
+       return true;
+@@ -261,6 +267,26 @@ fd6_layout_multiplanar_resource(struct fd_resource *y_rsc,
+                                                   uv_prsc->last_level + 1);
+ }
+
++#ifdef FD_WDDM
++DEBUG_GET_ONCE_BOOL_OPTION(fd_z32_ubwc, "A740_FD_Z32_UBWC", true)
++DEBUG_GET_ONCE_BOOL_OPTION(fd_z32_lrz, "A740_FD_Z32_LRZ", true)
++
++static bool
++a740_plain_z32(struct fd_resource *rsc)
++{
++   const struct pipe_resource *p = &rsc->b.b;
++   const struct fd_screen *screen = fd_screen(p->screen);
++   return p->format == PIPE_FORMAT_Z32_FLOAT && (p->flags & FD_RESOURCE_PLAIN_Z32) &&
++          screen->gpu_id == 740 && screen->gen == 7 && !rsc->b.is_shared &&
++          !(p->bind & (PIPE_BIND_SHARED | PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET |
++                       PIPE_BIND_LINEAR | PIPE_BIND_USE_FRONT_RENDERING)) &&
++          !(p->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
++          p->usage != PIPE_USAGE_STAGING && p->target == PIPE_TEXTURE_2D &&
++          p->array_size == 1 && !p->last_level &&
++          p->nr_samples <= 1 && p->nr_storage_samples <= 1;
++}
++#endif
++
+ template <chip CHIP>
+ static uint32_t
+ fd6_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+@@ -275,14 +301,25 @@ fd6_layout_resource(struct fd_resource *rsc, enum fd_layout_type type)
+    if (type == FD_LAYOUT_UBWC)
+       ubwc = true;
+
+-   if (ubwc && !ok_ubwc_format(prsc->screen, prsc->format, prsc->nr_samples))
++   bool z32_ubwc = false, z32_lrz = false;
++#ifdef FD_WDDM
++   /* Allocation only. Keep modifier queries, imports and casts unchanged. */
++   if (CHIP == A7XX && a740_plain_z32(rsc)) {
++      z32_ubwc = !screen->info->props.broken_ds_ubwc_quirk &&
++                 debug_get_option_fd_z32_ubwc();
++      z32_lrz = debug_get_option_fd_z32_lrz();
++   }
++#endif
++   if (ubwc && !z32_ubwc &&
++       !ok_ubwc_format(prsc->screen, prsc->format, prsc->nr_samples))
+       ubwc = false;
+
+    struct fdl_image_params params = fd_image_params(prsc, ubwc, tile_mode, 0);
+
+    fdl6_layout_image(&rsc->layout, screen->info, &params, NULL);
+
+-   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) && !is_z32(prsc->format))
++   if (!FD_DBG(NOLRZ) && has_depth(prsc->format) &&
++       (!is_z32(prsc->format) || z32_lrz))
+       setup_lrz<CHIP>(rsc);
+
+    return rsc->layout.size;
 diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.c b/src/gallium/drivers/freedreno/freedreno_autotune.c
-index aa8bf9a..236b9e3 100644
+index aa8bf9a..6fdf210 100644
 --- a/src/gallium/drivers/freedreno/freedreno_autotune.c
 +++ b/src/gallium/drivers/freedreno/freedreno_autotune.c
-@@ -7,6 +7,13 @@
+@@ -3,10 +3,22 @@
+  * SPDX-License-Identifier: MIT
+  */
+
++#include <inttypes.h>
++#include <string.h>
++
+ #include "freedreno_autotune.h"
  #include "freedreno_batch.h"
  #include "freedreno_util.h"
 
 +#ifdef FD_WDDM
++#include "freedreno_resource.h"
++#include "util/format/u_format.h"
 +#include "util/u_framebuffer.h"
 +
 +DEBUG_GET_ONCE_BOOL_OPTION(fd_smallpass_sysmem, "A740_FD_SMALLPASS_SYSMEM", true)
@@ -1317,11 +1867,337 @@ index aa8bf9a..236b9e3 100644
  /**
   * Tracks, for a given batch key (which maps to a FBO/framebuffer state),
   *
-@@ -177,6 +184,28 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+@@ -105,7 +117,10 @@ get_result(struct fd_autotune *at, struct fd_batch_history *history)
+ static void
+ process_results(struct fd_autotune *at)
+ {
+-   uint32_t current_fence = at->results->fence;
++   uint32_t current_fence = __atomic_load_n(&at->results->fence, __ATOMIC_ACQUIRE);
++#ifdef FD_WDDM
++   unsigned processed = 0;
++#endif
+
+    list_for_each_entry_safe (struct fd_batch_result, result,
+                              &at->pending_results, node) {
+@@ -114,6 +129,9 @@ process_results(struct fd_autotune *at)
+
+       struct fd_batch_history *history = result->history;
+
++      /* A7xx writes end at start + 16. The accumulator at +8 can
++       * include earlier uses of this slot, even with the same FBO.
++       */
+       result->samples_passed = at->results->result[result->idx].samples_end -
+                                at->results->result[result->idx].samples_start;
+
+@@ -131,7 +149,20 @@ process_results(struct fd_autotune *at)
+          list_delinit(&old_result->node);
+          ralloc_free(old_result);
+       }
++#ifdef FD_WDDM
++      processed++;
++#endif
++   }
++
++#ifdef FD_WDDM
++   if (fd_wddm_trace_enabled()) {
++      unsigned pending = 0;
++      list_for_each_entry (struct fd_batch_result, result,
++                           &at->pending_results, node)
++         pending++;
++      fd_wddm_autotune(current_fence, processed, pending);
+    }
++#endif
+ }
+
+ static bool
+@@ -139,8 +170,16 @@ fallback_use_bypass(struct fd_batch *batch)
+ {
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
++   unsigned reasons = batch->gmem_reason;
++#ifdef FD_WDDM
++   /* Recording blend on uncleared passes must not disqualify small
++    * draws that already used bypass before bandwidth tuning. */
++   if (!batch->cleared && pfb->nr_cbufs == 1)
++      reasons &= ~FD_GMEM_BLEND_ENABLED;
++#endif
++
+    /* Fallback logic if we have no historical data about the rendertarget: */
+-   if (batch->cleared || batch->gmem_reason ||
++   if (batch->cleared || reasons ||
+        (batch->num_draws > 5) || (pfb->samples > 1)) {
+       return false;
+    }
+@@ -148,6 +187,214 @@ fallback_use_bypass(struct fd_batch *batch)
+    return true;
+ }
+
++#ifdef FD_WDDM
++DEBUG_GET_ONCE_BOOL_OPTION(fd_bandwidth, "A740_FD_BANDWIDTH", true)
++DEBUG_GET_ONCE_BOOL_OPTION(fd_clear_sysmem, "A740_FD_CLEAR_SYSMEM", false)
++
++/* fd6_emit_sysmem_prep handles LRZ, then emit_sysmem_clears uses the
++ * UBWC-aware A2D destination. Only promote complete, single-plane clears.
++ * fd6_clear only splits subpasses after a draw.
++ */
++static enum fd_wddm_event
++clear_decision(struct fd_batch *batch)
++{
++   struct pipe_framebuffer_state *fb = &batch->framebuffer;
++   struct pipe_surface *zs = &fb->zsbuf;
++   if (batch->nondraw || batch->subpass->num_draws ||
++       (batch->subpass->fast_cleared & ~FD_BUFFER_LRZ) != batch->cleared)
++      return FD_EVT_CLEAR_REJ_FAST;
++   if (batch->restore || batch->resolve != batch->cleared ||
++       batch->gmem_reason != FD_GMEM_CLEARS_DEPTH_STENCIL)
++      return FD_EVT_CLEAR_REJ_MASK;
++   if (!fb->width || !fb->height || fb->samples > 1 || fb->layers > 1 ||
++       fb->nr_cbufs > 1 || !zs->texture || zs->nr_samples ||
++       fd_resource_nr_samples(zs->texture) != 1 ||
++       util_framebuffer_get_num_samples(fb) != 1 ||
++       util_framebuffer_get_num_layers(fb) != 1)
++      return FD_EVT_CLEAR_REJ_FB;
++
++   /* gmem_key_init may still add an implicit restore. Check the storage
++    * format too, so a depth-only view cannot hide packed stencil. */
++   if (zs->format != zs->texture->format || fd_resource(zs->texture)->stencil)
++      return FD_EVT_CLEAR_REJ_FORMAT;
++   unsigned required = PIPE_CLEAR_DEPTH;
++   switch (zs->format) {
++   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
++      if (!(batch->cleared & PIPE_CLEAR_STENCIL))
++         return FD_EVT_CLEAR_REJ_PARTIAL;
++      required |= PIPE_CLEAR_STENCIL;
++      break;
++   case PIPE_FORMAT_Z16_UNORM:
++   case PIPE_FORMAT_Z24X8_UNORM:
++   case PIPE_FORMAT_Z32_FLOAT:
++      break;
++   default:
++      return FD_EVT_CLEAR_REJ_FORMAT;
++   }
++
++   if (fb->nr_cbufs) {
++      struct pipe_surface *color = &fb->cbufs[0];
++      if (!color->texture || color->nr_samples ||
++          fd_resource_nr_samples(color->texture) != 1)
++         return FD_EVT_CLEAR_REJ_FB;
++      if (color->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
++          color->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
++          color->format != PIPE_FORMAT_R8G8B8A8_SRGB &&
++          color->format != PIPE_FORMAT_B8G8R8A8_SRGB)
++         return FD_EVT_CLEAR_REJ_FORMAT;
++      required |= PIPE_CLEAR_COLOR0;
++   }
++
++   return batch->cleared == required ? FD_EVT_SYS_CLEAR : FD_EVT_CLEAR_REJ_MASK;
++}
++
++/* fd6 loads/stores a packed Z/S surface once for either aspect. */
++static unsigned
++zs_cpp(unsigned mask, unsigned depth, unsigned stencil)
++{
++   if (!stencil)
++      return (mask & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) ? depth : 0;
++   return ((mask & PIPE_CLEAR_DEPTH) ? depth : 0) +
++          ((mask & PIPE_CLEAR_STENCIL) ? stencil : 0);
++}
++
++static enum fd_wddm_event
++bandwidth_decision(struct fd_batch *batch, struct fd_batch_history *history)
++{
++   struct pipe_framebuffer_state *fb = &batch->framebuffer;
++   struct fd_batch_result *cur = batch->autotune_result;
++   const unsigned zs = PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL;
++   unsigned masks = batch->cleared | batch->restore | batch->resolve;
++   bool depth = batch->gmem_reason & FD_GMEM_DEPTH_ENABLED;
++   bool zclear = batch->gmem_reason & FD_GMEM_CLEARS_DEPTH_STENCIL;
++   if (batch->subpass->num_draws != batch->num_draws)
++      return FD_EVT_BW_REJ_SUBPASS;
++   if (fb->nr_cbufs != 1)
++      return FD_EVT_BW_REJ_CBUFS;
++   if (!fb->cbufs[0].texture)
++      return FD_EVT_BW_REJ_COLOR;
++   if (fb->samples > 1 || util_framebuffer_get_num_samples(fb) != 1 ||
++       (fb->zsbuf.texture && (fb->zsbuf.nr_samples ||
++                              fd_resource_nr_samples(fb->zsbuf.texture) != 1)))
++      return FD_EVT_BW_REJ_SAMPLES;
++   if (fb->layers > 1 || util_framebuffer_get_num_layers(fb) != 1)
++      return FD_EVT_BW_REJ_LAYERS;
++   if (!(batch->resolve & PIPE_CLEAR_COLOR0))
++      return FD_EVT_BW_REJ_RESOLVE;
++   if (masks & ~(PIPE_CLEAR_COLOR0 | zs))
++      return FD_EVT_BW_REJ_MASK;
++   if (batch->gmem_reason & ~(FD_GMEM_DEPTH_ENABLED | FD_GMEM_CLEARS_DEPTH_STENCIL |
++                              FD_GMEM_BLEND_ENABLED))
++      return FD_EVT_BW_REJ_REASON;
++   if (zclear != !!(batch->cleared & zs))
++      return FD_EVT_BW_REJ_ZCLEAR;
++   if ((masks & zs) && !depth && !zclear)
++      return FD_EVT_BW_REJ_ZSTATE;
++   if (batch->cost < batch->num_draws)
++      return FD_EVT_BW_REJ_LOW_COST;
++   if (batch->cost > (depth ? 4ULL : 3ULL) * batch->num_draws)
++      return FD_EVT_BW_REJ_HIGH_COST;
++   if (util_format_is_yuv(fb->cbufs[0].format))
++      return FD_EVT_BW_REJ_YUV;
++
++   /* ZPASS misses rejected fragments and one multi-draw counts once.
++    * Only expand the policy to short Z/S passes, never infer low cost
++    * from the draw count alone. */
++   bool use_zs = depth || zclear;
++   if (use_zs && !fb->zsbuf.texture)
++      return FD_EVT_BW_REJ_ZBUF;
++   if (use_zs && batch->num_draws >= 5)
++      return FD_EVT_BW_REJ_DRAWS;
++
++   /* The same FBO can alternate heavy and light passes. Use the peak
++    * of at least two comparable completed passes, never wait for one.
++    * Zero draws in the history also identifies ineligible passes. */
++   cur->draws = batch->num_draws;
++   cur->cleared = batch->cleared;
++   cur->restore = batch->restore;
++   cur->resolve = batch->resolve;
++   cur->reasons = batch->gmem_reason;
++   uint64_t pixels = (uint64_t)fb->width * fb->height;
++   uint64_t peak = 0;
++   unsigned matches = 0;
++   list_for_each_entry (struct fd_batch_result, prev, &history->results, node) {
++      if (prev->draws != cur->draws || prev->cost != cur->cost ||
++          prev->cleared != cur->cleared || prev->restore != cur->restore ||
++          prev->resolve != cur->resolve || prev->reasons != cur->reasons)
++         continue;
++      peak = MAX2(peak, prev->samples_passed);
++      matches++;
++   }
++   if (matches < 2)
++      return FD_EVT_BW_REJ_MATCHES;
++   if (!pixels || pixels > UINT32_MAX)
++      return FD_EVT_BW_REJ_AREA;
++   if (peak > pixels)
++      return FD_EVT_BW_REJ_PEAK;
++
++   unsigned color = util_format_get_blocksize(fb->cbufs[0].format);
++   if (!color)
++      return FD_EVT_BW_REJ_CPP;
++
++   uint64_t loads = (cur->restore & PIPE_CLEAR_COLOR0) ? color : 0;
++   uint64_t stores = color;
++   uint64_t clears = (cur->cleared & PIPE_CLEAR_COLOR0) ? color : 0;
++   uint64_t draws;
++   if (use_zs) {
++      struct fd_resource *rsc = fd_resource(fb->zsbuf.texture);
++      const struct util_format_description *desc =
++         util_format_description(fb->zsbuf.format);
++      unsigned aspects = (util_format_has_depth(desc) ? PIPE_CLEAR_DEPTH : 0) |
++                         (util_format_has_stencil(desc) ? PIPE_CLEAR_STENCIL : 0);
++      unsigned z = rsc->layout.cpp;
++      unsigned s = rsc->stencil ? rsc->stencil->layout.cpp : 0;
++      if (!z || (rsc->stencil && !s))
++         return FD_EVT_BW_REJ_ZCPP;
++      if ((masks & zs & ~aspects) || (depth && !(aspects & PIPE_CLEAR_DEPTH)))
++         return FD_EVT_BW_REJ_ASPECT;
++
++      /* Restoring and storing both surfaces costs a full color + Z
++       * write even after the 50% tile discount. Use the byte budget
++       * above half coverage, still capped at one frame of ZPASS. */
++      const unsigned cz = PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH;
++      bool roundtrip = batch->ctx->screen->gen == 7 && depth && !cur->cleared &&
++                       (cur->restore & cur->resolve & cz) == cz;
++      if (!roundtrip && peak > pixels / 2)
++         return FD_EVT_BW_REJ_HALF;
++
++      /* Mirror gmem_key_init's implicit restore without changing the batch.
++       * A partial packed clear also reads the old pixel in fd6_blitter. */
++      unsigned preserve = zclear ? aspects & ~cur->cleared : 0;
++      loads += zs_cpp(cur->restore | preserve, z, s);
++      stores += zs_cpp(cur->resolve, z, s);
++      clears += zs_cpp(cur->cleared, z, s);
++      if (preserve && !s)
++         clears += z;
++
++      /* Charge every passed sample for the most expensive combination
++       * seen in this pass, including a possible depth read and write. */
++      unsigned color_ops = (cur->reasons & FD_GMEM_BLEND_ENABLED) ? 2 : 1;
++      if (cur->cost > (color_ops + (depth ? 2 : 0)) * cur->draws)
++         return FD_EVT_BW_REJ_OPS;
++      draws = peak * (color_ops * color + (depth ? 2 * z : 0));
++   } else {
++      draws = (peak * cur->cost / cur->draws) * color;
++   }
++
++   uint64_t sys = pixels * clears + draws;
++   uint64_t tile = pixels * (loads + stores);
++   /* Without a clear, fd6 can skip empty bins. Discount the full-frame
++    * estimate for Z/S passes. Keep the opaque exception color-only. */
++   if (cur->draws < 5 && cur->cost == cur->draws && !cur->reasons)
++      return FD_EVT_SYS_BW;
++   if (10 * sys > 11 * tile + draws)
++      return FD_EVT_BW_REJ_BYTES;
++   if (use_zs && !cur->cleared && 10 * sys > 11 * (tile / 2) + draws)
++      return FD_EVT_BW_REJ_DISCOUNT;
++   return FD_EVT_SYS_BW;
++}
++#endif
++
+ /**
+  * A magic 8-ball that tells the gmem code whether we should do bypass mode
+  * for moar fps.
+@@ -157,29 +404,82 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+ {
+    struct pipe_framebuffer_state *pfb = &batch->framebuffer;
+
++   if (!at->results)
++      return fallback_use_bypass(batch);
++
+    process_results(at);
+
+    /* Only enable on gen's that opt-in (and actually have sample-passed
+     * collection wired up:
+     */
+-   if (!batch->ctx->screen->gmem_reason_mask)
+-      return fallback_use_bypass(batch);
+-
+-   if (batch->gmem_reason & ~batch->ctx->screen->gmem_reason_mask)
++   if (!batch->ctx->screen->gmem_reason_mask ||
++       (batch->gmem_reason & ~batch->ctx->screen->gmem_reason_mask)) {
++#ifdef FD_WDDM
++      batch->bypass_event = FD_EVT_BW_REJ_SCREEN;
++#endif
+       return fallback_use_bypass(batch);
++   }
+
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       /* If ms-rtt is involved, force GMEM, as we don't currently
+        * implement a temporary render target that we can MSAA resolve
+        * from
+        */
+-      if (pfb->cbufs[i].texture && pfb->cbufs[i].nr_samples)
++      if (pfb->cbufs[i].texture && pfb->cbufs[i].nr_samples) {
++#ifdef FD_WDDM
++         batch->bypass_event = FD_EVT_BW_REJ_MSRT;
++#endif
           return fallback_use_bypass(batch);
++      }
     }
 
 +#ifdef FD_WDDM
++   /* Skip ZPASS collection for a known clear, keeping it out of the
++    * five-result draw history. Leave other cases to the normal tuner. */
++   if (!batch->num_draws && (batch->cleared & PIPE_CLEAR_DEPTH) &&
++       batch->ctx->screen->gen == 7) {
++      if (debug_get_option_fd_clear_sysmem()) {
++         batch->bypass_event = clear_decision(batch);
++         if (batch->bypass_event == FD_EVT_SYS_CLEAR)
++            return true;
++      } else if (!(batch->cleared & PIPE_CLEAR_COLOR)) {
++         /* Keep depth-only clears tiled even with a sub-500 sample
++          * history. Don't feed their zeroes back into draw history.
++          */
++         return false;
++      }
++   }
++
 +   /* One indexed multi-draw counts once. A color write plus depth test
 +    * and write costs three, even when the initial clears avoid all loads.
 +    * Leave restore traffic and longer passes to the normal tuner.
@@ -1329,6 +2205,7 @@ index aa8bf9a..236b9e3 100644
 +   if (batch->num_draws && batch->num_draws <= 32 &&
 +       (uint64_t)pfb->width * pfb->height >= 1920ULL * 1080 &&
 +       pfb->samples <= 1 && pfb->layers <= 1 &&
++       !(pfb->zsbuf.texture && pfb->zsbuf.nr_samples) &&
 +       pfb->nr_cbufs == 1 && pfb->cbufs[0].texture &&
 +       !batch->restore && (batch->cleared & PIPE_CLEAR_COLOR0) &&
 +       (!(batch->gmem_reason & FD_GMEM_DEPTH_ENABLED) ||
@@ -1344,27 +2221,113 @@ index aa8bf9a..236b9e3 100644
 +#endif
 +
     struct fd_batch_history *history = get_history(at, batch);
-    if (!history)
+-   if (!history)
++   if (!history) {
++#ifdef FD_WDDM
++      if (batch->num_draws)
++         batch->bypass_event = FD_EVT_BW_REJ_HISTORY;
++#endif
        return fallback_use_bypass(batch);
++   }
+
+    batch->autotune_result = get_result(at, history);
+    batch->autotune_result->cost = batch->cost;
+@@ -189,8 +489,21 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+    if (use_bypass)
+       return true;
+
++#ifdef FD_WDDM
++   if (batch->num_draws) {
++      batch->bypass_event = debug_get_option_fd_bandwidth() ?
++         bandwidth_decision(batch, history) : FD_EVT_BW_REJ_OFF;
++      if (batch->bypass_event == FD_EVT_SYS_BW) {
++         fd_wddm_count(FD_EVT_SYS_BW);
++         if (batch->resolve & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_SYS_BW_Z);
++         return true;
++      }
++   }
++#endif
++
+    if (history->num_results > 0) {
+-      uint32_t total_samples = 0;
++      uint64_t total_samples = 0;
+
+       // TODO we should account for clears somehow
+       // TODO should we try to notice if there is a drastic change from
+@@ -207,6 +520,8 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+        */
+       if (avg_samples < 500.0f)
+          return true;
++      if (!batch->num_draws)
++         return false;
+
+       /* Cost-per-sample is an estimate for the average number of reads+
+        * writes for a given passed sample.
+@@ -215,7 +530,7 @@ fd_autotune_use_bypass(struct fd_autotune *at, struct fd_batch *batch)
+       sample_cost /= batch->num_draws;
+
+       float total_draw_cost = (avg_samples * sample_cost) / batch->num_draws;
+-      DBG("%08x:%u\ttotal_samples=%u, avg_samples=%f, sample_cost=%f, "
++      DBG("%08x:%u\ttotal_samples=%" PRIu64 ", avg_samples=%f, sample_cost=%f, "
+           "total_draw_cost=%f\n",
+           batch->hash, batch->num_draws, total_samples, avg_samples,
+           sample_cost, total_draw_cost);
+@@ -236,7 +551,9 @@ fd_autotune_init(struct fd_autotune *at, struct fd_device *dev)
+
+    at->results_mem = fd_bo_new(dev, sizeof(struct fd_autotune_results),
+                                0, "autotune");
+-   at->results = fd_bo_map(at->results_mem);
++   at->results = at->results_mem ? fd_bo_map(at->results_mem) : NULL;
++   if (at->results)
++      memset(at->results, 0, sizeof(*at->results));
+
+    list_inithead(&at->pending_results);
+ }
+@@ -245,5 +562,6 @@ void
+ fd_autotune_fini(struct fd_autotune *at)
+ {
+    _mesa_hash_table_destroy(at->ht, NULL);
+-   fd_bo_del(at->results_mem);
++   if (at->results_mem)
++      fd_bo_del(at->results_mem);
+ }
+diff --git a/src/gallium/drivers/freedreno/freedreno_autotune.h b/src/gallium/drivers/freedreno/freedreno_autotune.h
+index a667717..9f208dd 100644
+--- a/src/gallium/drivers/freedreno/freedreno_autotune.h
++++ b/src/gallium/drivers/freedreno/freedreno_autotune.h
+@@ -146,6 +146,9 @@ struct fd_batch_result {
+     */
+    struct fd_batch_history *history;
+    struct list_head node;
++#ifdef FD_WDDM
++   uint32_t draws, cleared, restore, resolve, reasons;
++#endif
+    uint32_t cost;
+    uint64_t samples_passed;
+ };
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.c b/src/gallium/drivers/freedreno/freedreno_batch.c
-index 0c3c39e..5b4bf4b 100644
+index 0c3c39e..7b90a20 100644
 --- a/src/gallium/drivers/freedreno/freedreno_batch.c
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.c
-@@ -530,6 +530,9 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
+@@ -530,6 +530,12 @@ fd_batch_resource_write(struct fd_batch *batch, struct fd_resource *rsc)
      */
     rsc->valid = true;
 
 +#ifdef FD_WDDM
 +   rsc->gpu_written = true;
++   /* Nondraw writes include A2D blits, texture clears and compute. */
++   if (batch->nondraw)
++      fd_invalidate_z32_lrz(rsc, false);
 +#endif
     rsc->track->executed_barriers = 0;
 
     if (track->write_batch == batch)
 diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
-index 994b60c..4402515 100644
+index 994b60c..c87caee 100644
 --- a/src/gallium/drivers/freedreno/freedreno_batch.h
 +++ b/src/gallium/drivers/freedreno/freedreno_batch.h
-@@ -109,6 +109,9 @@ struct fd_batch {
+@@ -109,11 +109,18 @@ struct fd_batch {
      */
     BITMASK_ENUM(fd_buffer_mask) invalidated, cleared, restore, resolve;
 
@@ -1374,8 +2337,70 @@ index 994b60c..4402515 100644
     /* is this a non-draw batch (ie compute/blit which has no pfb state)? */
     bool nondraw : 1;
     bool needs_flush : 1;
+    bool flushed : 1;
+    bool tessellation : 1; /* tessellation used in batch */
++   bool has_zpass_query : 1; /* Draw stream includes sample-count events. */
++#ifdef FD_WDDM
++   bool lrz_enabled : 1; /* At least one draw enabled LRZ. */
++#endif
+
+    /* Keep track if WAIT_FOR_IDLE is needed for registers we need
+     * to update via RMW:
+@@ -127,6 +134,10 @@ struct fd_batch {
+     * passing GMEM.
+     */
+    BITMASK_ENUM(fd_gmem_reason) gmem_reason;
++#ifdef FD_WDDM
++   /* Report the first failed policy check only if this batch ran tiled. */
++   enum fd_wddm_event bypass_event;
++#endif
+
+    /* At submit time, once we've decided that this batch will use GMEM
+     * rendering, the appropriate gmem state is looked up:
+diff --git a/src/gallium/drivers/freedreno/freedreno_blitter.c b/src/gallium/drivers/freedreno/freedreno_blitter.c
+index cf66d33..203a9a5 100644
+--- a/src/gallium/drivers/freedreno/freedreno_blitter.c
++++ b/src/gallium/drivers/freedreno/freedreno_blitter.c
+@@ -138,7 +138,7 @@ fd_blitter_prep(struct fd_context *ctx, const struct pipe_blit_info *info)
+    }
+
+    if (src == dst)
+-      pipe->flush(pipe, NULL, 0);
++      pipe->flush(pipe, NULL, PIPE_FLUSH_INTERMEDIATE);
+
+    DBG_BLIT(info, NULL);
+
+@@ -430,6 +430,9 @@ fd_blit(struct pipe_context *pctx, const struct pipe_blit_info *blit_info)
+    if (info.render_condition_enable && !fd_render_condition_check(pctx))
+       return true;
+
++#ifdef FD_WDDM
++   fd_invalidate_z32_lrz(fd_resource(info.dst.resource), true);
++#endif
+    if (ctx->blit && ctx->blit(ctx, &info))
+       return true;
+
+@@ -469,7 +472,7 @@ fd_blitter_pipe_copy_region(struct fd_context *ctx, struct pipe_resource *dst,
+
+    if (src == dst) {
+       struct pipe_context *pctx = &ctx->base;
+-      pctx->flush(pctx, NULL, 0);
++      pctx->flush(pctx, NULL, PIPE_FLUSH_INTERMEDIATE);
+    }
+
+    /* TODO we could invalidate if dst box covers dst level fully. */
+@@ -493,6 +496,9 @@ fd_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
+ {
+    struct fd_context *ctx = fd_context(pctx);
+
++#ifdef FD_WDDM
++   fd_invalidate_z32_lrz(fd_resource(dst), true);
++#endif
+    /* The blitter path handles compressed formats only if src and dst format
+     * match, in other cases just fall back to sw:
+     */
 diff --git a/src/gallium/drivers/freedreno/freedreno_context.c b/src/gallium/drivers/freedreno/freedreno_context.c
-index e642299..3528395 100644
+index e642299..0555f9e 100644
 --- a/src/gallium/drivers/freedreno/freedreno_context.c
 +++ b/src/gallium/drivers/freedreno/freedreno_context.c
 @@ -31,6 +31,13 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
@@ -1392,7 +2417,21 @@ index e642299..3528395 100644
     DBG("%p: %p: flush: flags=%x, fencep=%p", ctx, batch, flags, fencep);
 
     if (fencep && !batch) {
-@@ -118,6 +125,20 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+@@ -44,6 +51,13 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
+       fd_bc_dump(ctx, "need fence, last_fence=%p", ctx->last_fence);
+       batch = fd_context_batch(ctx);
+    } else if (!batch) {
++#ifdef FD_WDDM
++      /* glFlush can follow a blit which finished recording on its own. */
++      if (ctx->last_fence && !(flags & (PIPE_FLUSH_DEFERRED | PIPE_FLUSH_INTERMEDIATE))) {
++         fd_pipe_fence_ref(&fence, ctx->last_fence);
++         goto out;
++      }
++#endif
+       return;
+    }
+
+@@ -118,6 +132,25 @@ fd_context_flush(struct pipe_context *pctx, struct pipe_fence_handle **fencep,
     fd_bc_dump(ctx, "%p: remaining:\n", ctx);
 
  out:
@@ -1406,14 +2445,37 @@ index e642299..3528395 100644
 +         fd_batch_flush(fence->batch);
 +      /* Detach this merge group before handoff. The presenter or GL
 +       * client waits for submit completion in fd_pipe_wait_timeout(). */
-+      if (fencep && fence->fence && !fd_fence_submitted(fence->fence))
-+         fd_fence_sp_kick(fence->fence);
++      if ((fencep || !(flags & PIPE_FLUSH_INTERMEDIATE)) &&
++          fence->fence && !fd_fence_submitted(fence->fence)) {
++         enum fd_wddm_event reason = fencep ? FD_EVT_KICK_FENCE : FD_EVT_KICK_FLUSH;
++         if (flags & PIPE_FLUSH_END_OF_FRAME)
++            reason = FD_EVT_KICK_FRAME;
++         fd_fence_sp_kick(fence->fence, reason);
++      }
 +   }
 +#endif
     if (fencep)
        fd_pipe_fence_ref(fencep, fence);
 
-@@ -275,6 +296,18 @@ fd_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
+@@ -142,7 +175,7 @@ fd_texture_barrier(struct pipe_context *pctx, unsigned flags) in_dt
+     * cache flush, perhaps?  But we don't know if future draws would cause
+     * us to use GMEM, and a flush in bypass isn't the end of the world.
+     */
+-   fd_context_flush(pctx, NULL, 0);
++   fd_context_flush(pctx, NULL, PIPE_FLUSH_INTERMEDIATE);
+ }
+
+ static void
+@@ -151,7 +184,7 @@ fd_memory_barrier(struct pipe_context *pctx, unsigned flags)
+    if (!(flags & ~PIPE_BARRIER_UPDATE))
+       return;
+
+-   fd_context_flush(pctx, NULL, 0);
++   fd_context_flush(pctx, NULL, PIPE_FLUSH_INTERMEDIATE);
+ }
+
+ static void
+@@ -275,6 +308,18 @@ fd_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
     va_end(args);
  }
 
@@ -1432,7 +2494,7 @@ index e642299..3528395 100644
  /**
   * If we have a pending fence_server_sync() (GPU side sync), flush now.
   * The alternative to try to track this with batch dependencies gets
-@@ -285,6 +318,7 @@ fd_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
+@@ -285,6 +330,7 @@ fd_cs_trace_end(struct u_trace_context *utctx, void *cs, const char *fmt, ...)
  void
  fd_context_switch_from(struct fd_context *ctx)
  {
@@ -1440,7 +2502,7 @@ index e642299..3528395 100644
     if (ctx->batch && (ctx->batch->in_fence_fd != -1))
        fd_batch_flush(ctx->batch);
  }
-@@ -337,6 +371,7 @@ fd_context_batch_draw(struct fd_context *ctx)
+@@ -337,6 +383,7 @@ fd_context_batch_draw(struct fd_context *ctx)
 
     tc_assert_driver_thread(ctx->tc);
 
@@ -1448,7 +2510,7 @@ index e642299..3528395 100644
     if (ctx->batch_nondraw) {
        fd_batch_reference(&ctx->batch_nondraw, NULL);
        fd_context_all_dirty(ctx);
-@@ -365,6 +400,7 @@ fd_context_batch_nondraw(struct fd_context *ctx)
+@@ -365,6 +412,7 @@ fd_context_batch_nondraw(struct fd_context *ctx)
 
     tc_assert_driver_thread(ctx->tc);
 
@@ -1456,7 +2518,7 @@ index e642299..3528395 100644
     fd_batch_reference(&batch, ctx->batch_nondraw);
 
     if (unlikely(!batch)) {
-@@ -691,9 +727,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
+@@ -691,9 +739,11 @@ fd_context_init(struct fd_context *ctx, struct pipe_screen *pscreen,
     pctx->emit_string_marker = fd_emit_string_marker;
     pctx->set_debug_callback = fd_set_debug_callback;
     pctx->get_device_reset_status = fd_get_device_reset_status;
@@ -1467,8 +2529,8 @@ index e642299..3528395 100644
 +#endif
     pctx->texture_barrier = fd_texture_barrier;
     pctx->memory_barrier = fd_memory_barrier;
- 
-@@ -752,6 +790,10 @@ fail:
+
+@@ -752,6 +802,10 @@ fail:
  struct pipe_context *
  fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
  {
@@ -1477,9 +2539,9 @@ index e642299..3528395 100644
 +      return pctx;
 +#endif
     struct fd_context *ctx = fd_context(pctx);
- 
+
     if (!(flags & PIPE_CONTEXT_PREFER_THREADED))
-@@ -765,7 +807,11 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
+@@ -765,7 +819,11 @@ fd_context_init_tc(struct pipe_context *pctx, unsigned flags)
        pctx, &ctx->screen->transfer_pool,
        fd_replace_buffer_storage,
        &(struct threaded_context_options){
@@ -1492,7 +2554,7 @@ index e642299..3528395 100644
           .unsynchronized_get_device_reset_status = true,
           .unsynchronized_create_fence_fd = true,
 diff --git a/src/gallium/drivers/freedreno/freedreno_draw.c b/src/gallium/drivers/freedreno/freedreno_draw.c
-index ac7d2d4..a10b7b8 100644
+index ac7d2d4..0baa27f 100644
 --- a/src/gallium/drivers/freedreno/freedreno_draw.c
 +++ b/src/gallium/drivers/freedreno/freedreno_draw.c
 @@ -13,6 +13,7 @@
@@ -1503,7 +2565,43 @@ index ac7d2d4..a10b7b8 100644
 
  #include "freedreno_blitter.h"
  #include "freedreno_context.h"
-@@ -321,6 +322,136 @@ needs_indirect_barrier(struct fd_batch *batch, struct pipe_resource *prsc)
+@@ -47,6 +48,17 @@ resource_written(struct fd_batch *batch, struct pipe_resource *prsc) assert_dt
+    fd_batch_resource_write(batch, fd_resource(prsc));
+ }
+
++/* Color and image writes can alias a depth resource. */
++static void
++surface_written(struct fd_batch *batch, struct pipe_resource *prsc) assert_dt
++{
++#ifdef FD_WDDM
++   if (prsc)
++      fd_invalidate_z32_lrz(fd_resource(prsc), false);
++#endif
++   resource_written(batch, prsc);
++}
++
+ static void
+ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+ {
+@@ -118,7 +130,7 @@ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+
+          buffers |= PIPE_CLEAR_COLOR0 << i;
+
+-         resource_written(batch, pfb->cbufs[i].texture);
++         surface_written(batch, pfb->cbufs[i].texture);
+       }
+    }
+
+@@ -154,7 +166,7 @@ batch_draw_tracking_for_dirty_bits(struct fd_batch *batch) assert_dt
+             u_foreach_bit (i, ctx->shaderimg[s].enabled_mask) {
+                struct pipe_image_view *img = &ctx->shaderimg[s].si[i];
+                if (img->access & PIPE_IMAGE_ACCESS_WRITE)
+-                  resource_written(batch, img->resource);
++                  surface_written(batch, img->resource);
+                else
+                   resource_read(batch, img->resource);
+             }
+@@ -321,6 +333,136 @@ needs_indirect_barrier(struct fd_batch *batch, struct pipe_resource *prsc)
     return needs_barrier;
  }
 
@@ -1640,7 +2738,7 @@ index ac7d2d4..a10b7b8 100644
  static void
  fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
              unsigned drawid_offset,
-@@ -389,6 +520,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+@@ -389,6 +531,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
        pctx->memory_barrier(pctx, PIPE_BARRIER_INDIRECT_BUFFER);
     }
 
@@ -1652,7 +2750,7 @@ index ac7d2d4..a10b7b8 100644
     batch_draw_tracking(batch, info, indirect);
 
     while (unlikely(batch->flushed)) {
-@@ -423,6 +559,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
+@@ -423,6 +570,11 @@ fd_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
     ctx->draw_vbos(ctx, info, drawid_offset, indirect, draws, num_draws, index_offset);
 
@@ -1664,8 +2762,26 @@ index ac7d2d4..a10b7b8 100644
     if (unlikely(ctx->stats_users > 0))
        update_draw_stats(ctx, info, draws, num_draws);
 
+@@ -489,7 +641,7 @@ batch_clear_tracking(struct fd_batch *batch, unsigned buffers) assert_dt
+    if (buffers & PIPE_CLEAR_COLOR)
+       for (unsigned i = 0; i < pfb->nr_cbufs; i++)
+          if (buffers & (PIPE_CLEAR_COLOR0 << i))
+-            resource_written(batch, pfb->cbufs[i].texture);
++            surface_written(batch, pfb->cbufs[i].texture);
+
+    if (buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) {
+       resource_written(batch, pfb->zsbuf.texture);
+@@ -626,7 +778,7 @@ fd_launch_grid(struct pipe_context *pctx,
+    u_foreach_bit (i, ctx->shaderimg[MESA_SHADER_COMPUTE].enabled_mask) {
+       struct pipe_image_view *img = &ctx->shaderimg[MESA_SHADER_COMPUTE].si[i];
+       if (img->access & PIPE_IMAGE_ACCESS_WRITE)
+-         resource_written(batch, img->resource);
++         surface_written(batch, img->resource);
+       else
+          resource_read(batch, img->resource);
+    }
 diff --git a/src/gallium/drivers/freedreno/freedreno_fence.c b/src/gallium/drivers/freedreno/freedreno_fence.c
-index b0638e1..e01a98d 100644
+index b0638e1..fb032c7 100644
 --- a/src/gallium/drivers/freedreno/freedreno_fence.c
 +++ b/src/gallium/drivers/freedreno/freedreno_fence.c
 @@ -6,6 +6,10 @@
@@ -1709,7 +2825,7 @@ index b0638e1..e01a98d 100644
  }
  
  void
-@@ -139,19 +159,42 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
+@@ -139,19 +159,43 @@ fd_pipe_fence_finish(struct pipe_screen *pscreen, struct pipe_context *pctx,
     if (fence->last_fence)
        return fd_pipe_fence_finish(pscreen, pctx, fence->last_fence, timeout);
  
@@ -1739,9 +2855,8 @@ index b0638e1..e01a98d 100644
 +#endif
 +#ifdef FD_WDDM
 +   int64_t start = pctx && timeout ? fd_wddm_trace_begin() : 0;
-+#endif
-+   int ret = fd_pipe_wait_timeout(fence->pipe, fence->fence, timeout);
-+#ifdef FD_WDDM
++   int ret = fd_pipe_wait_timeout_tagged(fence->pipe, fence->fence, timeout,
++                                          pctx ? FD_EVT_WAIT_CTX : FD_EVT_WAIT_NOCTX);
 +   if (start)
 +      fd_wddm_trace_end(FD_WDDM_CLIENT, start);
 +   if (ret && (ret != -ETIMEDOUT ||
@@ -1754,13 +2869,15 @@ index b0638e1..e01a98d 100644
 +                pctx ? "context" : "present", (unsigned long long)timeout,
 +                fence->fence->ufence, fence->fence->kfence, fence->fence->submit_error, ret);
 +   }
++#else
++   int ret = fd_pipe_wait_timeout(fence->pipe, fence->fence, timeout);
 +#endif
 +   return ret == 0;
  }
  
  /* ctx may be NULL for fences created from the screen.  Such a fence holds a
 diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
-index accf366..45d12eb 100644
+index accf366..4e48d88 100644
 --- a/src/gallium/drivers/freedreno/freedreno_gmem.c
 +++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
 @@ -731,6 +731,10 @@ flush_ring(struct fd_batch *batch)
@@ -1784,7 +2901,7 @@ index accf366..45d12eb 100644
 
     if (batch->nondraw) {
        DBG("%p: rendering non-draw", batch);
-@@ -846,6 +853,21 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+@@ -846,6 +853,89 @@ fd_gmem_render_tiles(struct fd_batch *batch)
        ctx->stats.batch_gmem++;
     }
 
@@ -1792,6 +2909,74 @@ index accf366..45d12eb 100644
 +   if (start) {
 +      fd_wddm_trace_end(batch->nondraw ? FD_WDDM_NONDRAW :
 +                        sysmem ? FD_WDDM_SYSMEM : FD_WDDM_GMEM, start);
++      if (sysmem && !batch->nondraw && batch->bypass_event == FD_EVT_SYS_CLEAR) {
++         fd_wddm_count(FD_EVT_SYS_CLEAR);
++         if (!pfb->nr_cbufs)
++            fd_wddm_count(FD_EVT_SYS_CLEAR_ZONLY);
++      }
++      if (!sysmem && !batch->nondraw) {
++         /* Overlapping attributes of passes that actually ran tiled. */
++         if (pfb->zsbuf.texture) {
++            struct fd_resource *zs = fd_resource(pfb->zsbuf.texture);
++            if (fd_resource_ubwc_enabled(zs, pfb->zsbuf.level))
++               fd_wddm_count(FD_EVT_AT_Z_UBWC);
++            if (batch->lrz_enabled)
++               fd_wddm_count(FD_EVT_AT_Z_LRZ);
++            if (pfb->zsbuf.format == PIPE_FORMAT_Z32_FLOAT ||
++                pfb->zsbuf.format == PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
++               fd_wddm_count(FD_EVT_AT_Z32);
++            else if (pfb->zsbuf.format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
++               fd_wddm_count(FD_EVT_AT_Z24S8);
++         }
++         if (batch->cleared)
++            fd_wddm_count(FD_EVT_GM_CLEAR);
++         if (batch->restore)
++            fd_wddm_count(FD_EVT_GM_RESTORE);
++         if (batch->gmem_reason & FD_GMEM_BLEND_ENABLED)
++            fd_wddm_count(FD_EVT_GM_BLEND);
++         if (batch->gmem_reason & FD_GMEM_DEPTH_ENABLED)
++            fd_wddm_count(FD_EVT_GM_DEPTH);
++         if (batch->resolve & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_GM_ZSTORE);
++         if ((uint64_t)pfb->width * pfb->height < 1920ULL * 1080)
++            fd_wddm_count(FD_EVT_GM_SUBHD);
++         if (batch->num_draws > 8)
++            fd_wddm_count(FD_EVT_GM_MANY);
++         if (batch->num_draws < 5)
++            fd_wddm_count(FD_EVT_GM_SMALL);
++         if (!batch->num_draws) {
++            fd_wddm_count(FD_EVT_GM_ZERO);
++            if (batch->bypass_event >= FD_EVT_CLEAR_REJ_FAST)
++               fd_wddm_count(batch->bypass_event);
++         } else if (batch->num_draws < 5 && (batch->resolve & PIPE_CLEAR_DEPTH)) {
++            fd_wddm_count(FD_EVT_GM_ZSMALL);
++            if (batch->bypass_event >= FD_EVT_BW_REJ_SCREEN)
++               fd_wddm_count(batch->bypass_event);
++         }
++         if (batch->cleared & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_GM_ZCLEAR);
++         if (batch->restore & PIPE_CLEAR_DEPTH)
++            fd_wddm_count(FD_EVT_GM_ZRESTORE);
++
++         /* Keep the original union for comparison with earlier runs. */
++         if (pfb->nr_cbufs != 1 || pfb->samples > 1 ||
++             (batch->gmem_reason & (FD_GMEM_FB_READ | FD_GMEM_STENCIL_ENABLED |
++                                    FD_GMEM_LOGICOP_ENABLED))) {
++            fd_wddm_count(FD_EVT_GM_OTHER);
++            if (pfb->nr_cbufs > 1)
++               fd_wddm_count(FD_EVT_GM_MRT);
++            if (!pfb->nr_cbufs)
++               fd_wddm_count(FD_EVT_GM_NOCOLOR);
++            if (batch->gmem_reason & FD_GMEM_FB_READ)
++               fd_wddm_count(FD_EVT_GM_FBREAD);
++            if (batch->gmem_reason & FD_GMEM_STENCIL_ENABLED)
++               fd_wddm_count(FD_EVT_GM_STENCIL);
++            if (batch->gmem_reason & FD_GMEM_LOGICOP_ENABLED)
++               fd_wddm_count(FD_EVT_GM_LOGICOP);
++            if (pfb->samples > 1)
++               fd_wddm_count(FD_EVT_GM_MSAA);
++         }
++      }
 +      /* Classify color attachment zero separately from the render path.
 +       * A transfer blit can instead appear as a nondraw batch. */
 +      if (!batch->nondraw && pfb->nr_cbufs && pfb->cbufs[0].texture) {
@@ -1823,7 +3008,7 @@ index 9dd20fa..98d3a26 100644
     fd_screen_unlock(batch->ctx->screen);
 
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.c b/src/gallium/drivers/freedreno/freedreno_resource.c
-index baf584c..38483e8 100644
+index baf584c..441e1c4 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.c
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.c
 @@ -176,11 +176,19 @@ __fd_resource_wait(struct fd_context *ctx, struct fd_resource *rsc, unsigned op,
@@ -1864,7 +3049,19 @@ index baf584c..38483e8 100644
     /* Flush any pending batches writing the resource before we go mucking around
      * in its insides.  The blit would immediately cause the batch to be flushed,
      * anyway.
-@@ -535,6 +551,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+@@ -437,6 +453,11 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
+    shadow->needs_ubwc_clear = rsc->needs_ubwc_clear;
+    rsc->needs_ubwc_clear = temp;
+
++#ifdef FD_WDDM
++   if (prsc->format == PIPE_FORMAT_Z32_FLOAT && rsc->layout.ubwc && !shadow->layout.ubwc)
++      fd_wddm_count(FD_EVT_Z32_DEMOTE);
++   fd_invalidate_z32_lrz(rsc, false);
++#endif
+    SWAP(rsc->layout, shadow->layout);
+    rsc->seqno = seqno_next_u16(&ctx->screen->rsc_seqno);
+
+@@ -535,6 +556,10 @@ fd_try_shadow_resource(struct fd_context *ctx, struct fd_resource *rsc,
     ctx->in_shadow = false;
 
     pipe_resource_reference(&pshadow, NULL);
@@ -1875,7 +3072,7 @@ index baf584c..38483e8 100644
 
     return true;
  }
-@@ -728,6 +748,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+@@ -728,6 +753,13 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
 
     assert(trans->b.staging == NULL); /* for threaded context only */
 
@@ -1889,7 +3086,7 @@ index baf584c..38483e8 100644
     /* Don't use pool_transfers_unsync. We are always in the driver
      * thread. Freeing an object into a different pool is allowed.
      */
-@@ -737,6 +764,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
+@@ -737,6 +769,11 @@ fd_resource_transfer_unmap(struct pipe_context *pctx,
  static void
  invalidate_resource(struct fd_resource *rsc, unsigned usage) assert_dt
  {
@@ -1901,7 +3098,7 @@ index baf584c..38483e8 100644
     bool needs_flush = pending(rsc, !!(usage & PIPE_MAP_WRITE));
     unsigned op = translate_usage(usage);
 
-@@ -869,6 +901,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -869,6 +906,10 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
                       prsc, level, usage, box->width, box->height, box->x, box->y);
     }
 
@@ -1912,7 +3109,7 @@ index baf584c..38483e8 100644
     if (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE) {
        invalidate_resource(rsc, usage);
     } else {
-@@ -902,9 +938,29 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -902,9 +943,29 @@ resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
            * the rsc->track is swapped but before the shadow blit completes.
            * I think this scenario only comes up with rusticl.
            */
@@ -1945,7 +3142,7 @@ index baf584c..38483e8 100644
              needs_flush = busy = false;
              ctx->stats.shadow_uploads++;
           } else {
-@@ -1018,6 +1074,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+@@ -1018,6 +1079,32 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
        return NULL;
     }
 
@@ -1978,7 +3175,39 @@ index baf584c..38483e8 100644
     if (usage & TC_TRANSFER_MAP_THREADED_UNSYNC) {
        ptrans = slab_zalloc(&ctx->transfer_pool_unsync);
     } else {
-@@ -1500,7 +1582,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+@@ -1046,6 +1133,10 @@ fd_resource_transfer_map(struct pipe_context *pctx, struct pipe_resource *prsc,
+    }
+
+    if (ret) {
++#ifdef FD_WDDM
++      if (usage & PIPE_MAP_WRITE)
++         fd_invalidate_z32_lrz(rsc, false);
++#endif
+       *pptrans = ptrans;
+    } else {
+       fd_resource_transfer_unmap(pctx, ptrans);
+@@ -1103,6 +1194,20 @@ fd_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *pctx,
+ {
+    struct fd_resource *rsc = fd_resource(prsc);
+
++#ifdef FD_WDDM
++   /* A later export must use a layout the import path can accept. */
++   if (prsc->format == PIPE_FORMAT_Z32_FLOAT && rsc->layout.ubwc) {
++      pctx = threaded_context_unwrap_sync(pctx);
++      struct fd_context *ctx = fd_screen_aux_context_get(pscreen);
++      bool ok = fd_try_shadow_resource(ctx, rsc, 0, NULL, DRM_FORMAT_MOD_QCOM_TILED3);
++      fd_screen_aux_context_put(pscreen);
++      if (!ok)
++         return false;
++   }
++   fd_invalidate_z32_lrz(rsc, false);
++   /* Any generic export permanently restores implicit synchronization. */
++   __atomic_store_n(&rsc->bo->wgl_scanout, false, __ATOMIC_RELAXED);
++#endif
+    rsc->b.is_shared = true;
+
+    if (prsc->target == PIPE_BUFFER)
+@@ -1500,7 +1605,7 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
        assert(handle.type == WINSYS_HANDLE_TYPE_FD);
        rsc = fd_resource(pscreen->resource_from_handle(
           pscreen, tmpl, &handle, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE));
@@ -1987,7 +3216,29 @@ index baf584c..38483e8 100644
        if (!rsc)
           return NULL;
 
-@@ -1673,7 +1755,13 @@ fd_invalidate_resource(struct pipe_context *pctx,
+@@ -1544,6 +1649,15 @@ fd_resource_create_with_modifiers(struct pipe_screen *pscreen,
+    if (!rsc->bo)
+       goto fail;
+
++#ifdef FD_WDDM
++   if (prsc->format == PIPE_FORMAT_Z32_FLOAT) {
++      if (rsc->layout.ubwc)
++         fd_wddm_count(FD_EVT_Z32_UBWC_ALLOC);
++      if (rsc->lrz)
++         fd_wddm_count(FD_EVT_Z32_LRZ_ALLOC);
++   }
++#endif
++
+    if (uv_prsc) {
+       uv_rsc->bo = fd_bo_ref(rsc->bo);
+       prsc->next = uv_prsc;
+@@ -1670,10 +1784,19 @@ fd_invalidate_resource(struct pipe_context *pctx,
+    struct fd_context *ctx = fd_context(pctx);
+    struct fd_resource *rsc = fd_resource(prsc);
+
++#ifdef FD_WDDM
++   fd_invalidate_z32_lrz(rsc, false);
++#endif
     if (prsc->target == PIPE_BUFFER) {
        /* Handle the glInvalidateBufferData() case:
         */
@@ -2001,7 +3252,44 @@ index baf584c..38483e8 100644
     } else if (rsc->track->write_batch) {
        /* Handle the glInvalidateFramebuffer() case, telling us that
         * we can skip resolve.
-@@ -1889,10 +1977,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
+@@ -1866,12 +1989,36 @@ fd_memobj_destroy(struct pipe_screen *pscreen,
+    free(pmemobj);
+ }
+
++#ifdef FD_WDDM
++static struct pipe_resource *
++fd_wddm_resource_create(struct pipe_screen *pscreen,
++                        const struct pipe_resource *tmpl)
++{
++   /* The vtbl callback sees plain Z32_FLOAT even for Z32_FLOAT_S8X24_UINT.
++    * Tag only original, implicit allocations, never imports or shadows.
++    */
++   if (tmpl->format != PIPE_FORMAT_Z32_FLOAT)
++      return u_transfer_helper_resource_create(pscreen, tmpl);
++
++   struct pipe_resource t = *tmpl;
++   t.flags |= FD_RESOURCE_PLAIN_Z32;
++   struct pipe_resource *prsc = u_transfer_helper_resource_create(pscreen, &t);
++   if (prsc)
++      prsc->flags &= ~FD_RESOURCE_PLAIN_Z32;
++   return prsc;
++}
++#endif
++
+ void
+ fd_resource_screen_init(struct pipe_screen *pscreen)
+ {
+    struct fd_screen *screen = fd_screen(pscreen);
+
++#ifdef FD_WDDM
++   pscreen->resource_create = fd_wddm_resource_create;
++#else
+    pscreen->resource_create = u_transfer_helper_resource_create;
++#endif
+    /* NOTE: u_transfer_helper does not yet support the _with_modifiers()
+     * variant:
+     */
+@@ -1889,10 +2036,12 @@ fd_resource_screen_init(struct pipe_screen *pscreen)
     if (!screen->layout_resource_for_handle)
        screen->layout_resource_for_handle = fd_layout_resource_for_handle;
 
@@ -2014,7 +3302,7 @@ index baf584c..38483e8 100644
  }
 
  static void
-@@ -1903,6 +1993,49 @@ fd_blit_pipe(struct pipe_context *pctx,
+@@ -1903,6 +2052,49 @@ fd_blit_pipe(struct pipe_context *pctx,
     fd_blit(pctx, blit_info);
  }
 
@@ -2064,7 +3352,7 @@ index baf584c..38483e8 100644
  void
  fd_resource_context_init(struct pipe_context *pctx)
  {
-@@ -1911,7 +2044,11 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1911,7 +2103,11 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->transfer_flush_region = u_transfer_helper_transfer_flush_region;
     pctx->buffer_unmap = u_transfer_helper_transfer_unmap;
     pctx->texture_unmap = u_transfer_helper_transfer_unmap;
@@ -2076,7 +3364,7 @@ index baf584c..38483e8 100644
     pctx->texture_subdata = u_default_texture_subdata;
     pctx->resource_copy_region = fd_resource_copy_region;
     pctx->blit = fd_blit_pipe;
-@@ -1919,3 +2056,90 @@ fd_resource_context_init(struct pipe_context *pctx)
+@@ -1919,3 +2115,92 @@ fd_resource_context_init(struct pipe_context *pctx)
     pctx->invalidate_resource = fd_invalidate_resource;
     pctx->get_sample_position = u_default_get_sample_position;
  }
@@ -2138,6 +3426,7 @@ index baf584c..38483e8 100644
 +      };
 +      _Static_assert(sizeof(ubwc_meta) == 48, "UBW4 metadata wire size");
 +      fd_bo_set_metadata(rsc->bo, &ubwc_meta, sizeof(ubwc_meta));
++      rsc->bo->wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", false);
 +      *name = gem;
 +      *pitch = pix_pitch;
 +      *size = total_bytes;
@@ -2158,6 +3447,7 @@ index baf584c..38483e8 100644
 +       fd_bo_get_name(rsc->bo, &gem) || !gem)
 +      return false;
 +
++   rsc->bo->wgl_scanout = debug_get_bool_option("A740_FD_MERGE_WGL", false);
 +   *name = gem;
 +   *pitch = stride;
 +   *size = bytes;
@@ -2168,7 +3458,7 @@ index baf584c..38483e8 100644
 +}
 +#endif
 diff --git a/src/gallium/drivers/freedreno/freedreno_resource.h b/src/gallium/drivers/freedreno/freedreno_resource.h
-index d3ad635..c65224e 100644
+index d3ad635..31710c6 100644
 --- a/src/gallium/drivers/freedreno/freedreno_resource.h
 +++ b/src/gallium/drivers/freedreno/freedreno_resource.h
 @@ -100,6 +100,12 @@ fd_resource_tracking_reference(struct fd_resource_tracking **ptr,
@@ -2204,11 +3494,24 @@ index d3ad635..c65224e 100644
     struct fd_bo *lrz;
  };
 
-@@ -202,6 +212,24 @@ fd_resource_plane(struct pipe_resource *prsc, unsigned plane)
+@@ -202,6 +212,37 @@ fd_resource_plane(struct pipe_resource *prsc, unsigned plane)
     return fd_resource(plane_prsc);
  }
 
 +#ifdef FD_WDDM
++/* Creation-only tag, before u_transfer_helper splits Z32F_S8. */
++#define FD_RESOURCE_PLAIN_Z32 PIPE_RESOURCE_FLAG_DRV_PRIV
++
++static inline void
++fd_invalidate_z32_lrz(struct fd_resource *rsc, bool copy)
++{
++   if (rsc->b.b.format == PIPE_FORMAT_Z32_FLOAT && rsc->lrz_valid) {
++      rsc->lrz_valid = false;
++      if (copy)
++         fd_wddm_count(FD_EVT_LRZ_INVAL_COPY);
++   }
++}
++
 +bool fd_stream_snapshots_enabled(void);
 +
 +/* Only the driver thread may read these bytes. A released write_batch

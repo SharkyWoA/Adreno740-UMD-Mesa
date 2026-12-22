@@ -1644,8 +1644,10 @@ static ULONGLONG esc_t0;
 static int esc_log = -1;
 static SRWLOCK esc_stats_lock = SRWLOCK_INIT;
 
-int64_t
-fd_wddm_trace_begin(void)
+static unsigned events[FD_EVT_COUNT];
+
+int
+fd_wddm_trace_enabled(void)
 {
    int enabled = __atomic_load_n(&esc_log, __ATOMIC_RELAXED);
    if (enabled < 0) {
@@ -1653,8 +1655,32 @@ fd_wddm_trace_begin(void)
       enabled = e && e[0] == '1';
       __atomic_store_n(&esc_log, enabled, __ATOMIC_RELAXED);
    }
+   return enabled;
+}
+
+void
+fd_wddm_count(enum fd_wddm_event event)
+{
+   if (fd_wddm_trace_enabled())
+      __atomic_fetch_add(&events[event], 1, __ATOMIC_RELAXED);
+}
+
+/* Called only while tracing. Snapshot the last context polled and
+ * sum completed results across contexts for the reporting window.
+ */
+void
+fd_wddm_autotune(uint32_t fence, unsigned processed, unsigned pending)
+{
+   __atomic_store_n(&events[FD_EVT_AT_FENCE_SEEN], fence, __ATOMIC_RELAXED);
+   __atomic_fetch_add(&events[FD_EVT_AT_PROCESSED], processed, __ATOMIC_RELAXED);
+   __atomic_store_n(&events[FD_EVT_AT_PENDING], pending, __ATOMIC_RELAXED);
+}
+
+int64_t
+fd_wddm_trace_begin(void)
+{
    LARGE_INTEGER t;
-   return enabled && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
+   return fd_wddm_trace_enabled() && QueryPerformanceCounter(&t) ? t.QuadPart : 0;
 }
 
 static void
@@ -1730,6 +1756,44 @@ esc_stats(unsigned nr, const void *data, unsigned size, int64_t start)
             fprintf(stderr, " %s", names[i]);
             print_time(&stages[i], us);
          }
+      }
+      static const char *const event_names[] = {
+         "kick_frame", "kick_flush", "kick_wait", "kick_bo",
+         "kick_shared", "kick_limit", "kick_pipe", "kick_fd",
+         "merge_wgl", "copy_start", "copy_join", "copy_source",
+         "copy_draw", "copy_busy", "copy_guard", "gm_clear",
+         "gm_restore", "gm_blend", "gm_depth", "gm_many",
+         "gm_small", "gm_other", "sys_bw",
+         "kick_poll", "kick_fence", "copy_barrier", "gm_zstore", "gm_subhd",
+         "gm_mrt", "gm_nocolor", "gm_fbread",
+         "gm_stencil", "gm_logicop", "gm_msaa",
+         "gm_zclear", "gm_zrestore", "gm_zero",
+         "gm_zsmall", "sys_bw_z", "wait_ctx",
+         "wait_noctx", "wait_drm",
+         "sys_clear", "sys_clear_zonly",
+         "at_fence_seen", "at_processed", "at_pending",
+         "at_z_ubwc", "at_z_lrz", "at_z32", "at_z24s8",
+         "bw_rej_screen",
+         "bw_rej_msrt", "bw_rej_history", "bw_rej_off",
+         "bw_rej_subpass", "bw_rej_cbufs", "bw_rej_color",
+         "bw_rej_samples", "bw_rej_layers", "bw_rej_resolve",
+         "bw_rej_mask", "bw_rej_reason", "bw_rej_zclear",
+         "bw_rej_zstate", "bw_rej_low_cost", "bw_rej_high_cost",
+         "bw_rej_yuv", "bw_rej_zbuf", "bw_rej_draws",
+         "bw_rej_matches", "bw_rej_area", "bw_rej_peak",
+         "bw_rej_cpp", "bw_rej_zcpp", "bw_rej_aspect",
+         "bw_rej_half", "bw_rej_ops", "bw_rej_discount",
+         "bw_rej_bytes", "clear_rej_fast", "clear_rej_mask",
+         "clear_rej_fb", "clear_rej_format", "clear_rej_partial",
+         "z32_ubwc_alloc", "z32_demote", "z32_copy_native",
+         "z32_lrz_alloc", "lrz_draw_valid", "lrz_draw_write",
+         "lrz_inval_copy",
+      };
+      _Static_assert(sizeof(event_names) / sizeof(event_names[0]) == FD_EVT_COUNT, "event names");
+      for (unsigned i = 0; i < FD_EVT_COUNT; i++) {
+         unsigned n = __atomic_exchange_n(&events[i], 0, __ATOMIC_RELAXED);
+         if (n)
+            fprintf(stderr, " %s=%u", event_names[i], n);
       }
       unsigned n = ops[DRM_COMMAND_BASE + DRM_MSM_GEM_SUBMIT].count;
       if (n)
